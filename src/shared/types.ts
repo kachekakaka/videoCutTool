@@ -241,6 +241,7 @@ export interface EngineState {
   queuePaused: boolean;
   priorityPlanId: string | null;
   storageError: string | null;
+  pendingResultMessage?: string;
   progress: ExecutionProgress | null;
 }
 export interface PersistedQueueState {
@@ -252,6 +253,9 @@ export interface PersistedQueueState {
 export interface ExecutionCancelResult {
   success: boolean;
   message?: string;
+  outcome?: 'cancelled' | 'completed' | 'failed' | 'pending-final';
+  error?: string;
+  outputPaths?: string[];
 }
 export interface ExecutionCancelAllResult {
   success: boolean;
@@ -260,6 +264,7 @@ export interface ExecutionCancelAllResult {
   dequeuedCount: number;
   message?: string;
   failedPlanIds?: string[];
+  exportFailures?: { planId: string; error: string; outputPaths: string[] }[];
   errors?: string[];
 }
 export interface PlanListResult { records: PlanRecord[]; issues: string[] }

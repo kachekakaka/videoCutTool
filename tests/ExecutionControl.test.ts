@@ -8,6 +8,9 @@ import { RetentionDraft } from '../src/shared/RetentionDraft';
 import { fileIdentityAsync } from '../src/main/services/MediaTools';
 import type { KeyframeProber } from '../src/main/services/KeyframeProber';
 import type { PlanRecord } from '../src/shared/types';
+import { caseDirectory } from './caseDirectory';
+import { ProcessingRuntime } from '../src/main/services/ProcessingRuntime';
+import { ConfigService } from '../src/main/services/ConfigService';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -21,8 +24,7 @@ function deferred<T>() {
 
 async function createFixture() {
   const base = path.resolve('../videoCutTool_tmp/execution-control-tests');
-  await fs.promises.mkdir(base, { recursive: true });
-  const directory = await fs.promises.mkdtemp(path.join(base, 'case-'));
+  const directory = await caseDirectory(base, 'case-');
   const slices = path.join(directory, 'cut/videoCutTool_tmp/slices');
   const registry = path.join(directory, 'registry');
   const plansDir = path.join(directory, 'plans');
@@ -94,6 +96,109 @@ afterEach(() => {
 });
 
 describe('任务执行停止、队列暂停与手动优先调度 (ExecutionControl)', () => {
+  it.each(['resume', 'priority'])('出队快照落盘前全部停止（%s）', async mode => {
+    const ctx = await createFixture();
+    const entered = deferred<void>(), release = deferred<void>();
+    const probe = vi.spyOn(ctx.prober, 'probe').mockRejectedValue(new Error('此时不应探测素材'));
+    const record = ctx.makeRecord('leaving-queue', '刚出队');
+    try {
+      await ctx.planManager.savePlan(record);
+      await ctx.planManager.pauseQueue();
+      await ctx.planManager.executePlan(record.id);
+      let intercepted = false;
+      ctx.engine.setQueueStateSaver(async state => {
+        if (!intercepted && state.queuedIds.length === 0) {
+          intercepted = true;
+          entered.resolve();
+          await release.promise;
+        }
+        await ctx.planManager.saveQueueState(state);
+      });
+      const dispatch = mode === 'resume' ? ctx.planManager.resumeQueue() : ctx.planManager.setPriorityPlan(record.id);
+      await entered.promise;
+      expect(probe).not.toHaveBeenCalled();
+      const first = ctx.planManager.cancelAllPlans(), second = ctx.planManager.cancelAllPlans();
+      const awaitingStop = Symbol();
+      const beforeRelease = await Promise.race([first, new Promise(resolve => setTimeout(() => resolve(awaitingStop), 100))]);
+      release.resolve();
+      await dispatch;
+      const result = await first;
+      expect(beforeRelease).toBe(awaitingStop);
+      expect(await second).toEqual(result);
+      expect(result).toMatchObject({ success: true, activeCancelled: true, dequeuedCount: 0 });
+      expect(probe).not.toHaveBeenCalled();
+      const saved = JSON.parse(await fs.promises.readFile(path.join(ctx.plansDir, record.id + '.json'), 'utf8'));
+      expect(saved.status).toBe('ready');
+      expect(ctx.engine.getState()).toMatchObject({ activePlanId: null, queuedIds: [], priorityPlanId: null });
+      const snapshot = JSON.parse(await fs.promises.readFile(path.join(ctx.directory, 'queue_state.json'), 'utf8'));
+      expect(snapshot).toMatchObject({ queuedIds: [], queuePaused: mode === 'priority', priorityPlanId: null });
+    } finally { release.resolve(); await ctx.cleanup(); }
+  });
+
+  it.each(['selected', 'all'])('全部停止后旧批次不能提交仍在检查的方案（%s）', async mode => {
+    const ctx = await createFixture();
+    const started = deferred<void>(), checking = deferred<void>(), release = deferred<void>();
+    const a = ctx.makeRecord('batch-a', '已执行');
+    const sourceB = path.join(ctx.directory, 'other.mp4');
+    await fs.promises.writeFile(sourceB, '第二份素材');
+    const b = { ...ctx.makeRecord('batch-b', '仍在检查'), sourcePath: sourceB, sourceIdentity: await fileIdentityAsync(sourceB) };
+    const readAccess = fs.promises.access.bind(fs.promises);
+    vi.spyOn(fs.promises, 'access').mockImplementation(async (file, flags) => {
+      if (file === sourceB) { checking.resolve(); await release.promise; }
+      await readAccess(file, flags);
+    });
+    const probe = vi.spyOn(ctx.prober, 'probe').mockImplementation(async (file, signal) => {
+      if (file === a.sourcePath) {
+        started.resolve();
+        if (!signal?.aborted) await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }));
+        throw new Error('已停止');
+      }
+      throw new Error('验证重新提交');
+    });
+    try {
+      await ctx.planManager.savePlan(b);
+      await new Promise(resolve => setTimeout(resolve, 5));
+      await ctx.planManager.savePlan(a);
+      const batch = mode === 'selected' ? ctx.planManager.executeSelected([a.id, b.id]) : ctx.planManager.batchExecute();
+      await Promise.all([started.promise, checking.promise]);
+      expect(await ctx.planManager.cancelAllPlans()).toMatchObject({ success: true, activeCancelled: true });
+      release.resolve();
+      expect(await batch).toMatchObject({ total: 2, queued: 1, errors: [expect.stringContaining('停止')] });
+      const saved = JSON.parse(await fs.promises.readFile(path.join(ctx.plansDir, b.id + '.json'), 'utf8'));
+      expect(saved.status).toBe('ready');
+      expect(probe.mock.calls.map(([file]) => file)).toEqual([a.sourcePath]);
+      expect(ctx.engine.getState().queuedIds).toEqual([]);
+      expect(await ctx.planManager.executePlan(b.id)).toMatchObject({ success: true });
+      await vi.waitFor(() => expect(probe.mock.calls.map(([file]) => file)).toEqual([a.sourcePath, b.sourcePath]));
+    } finally { release.resolve(); await ctx.cleanup(); }
+  });
+
+  it('全部停止等待已进入引擎提交链的方案落盘并移出队列', async () => {
+    const ctx = await createFixture();
+    const record = ctx.makeRecord('entered-engine', '已交给引擎');
+    const entered = deferred<void>(), release = deferred<void>();
+    const save = (ctx.planManager as any).persist.bind(ctx.planManager);
+    const probe = vi.spyOn(ctx.prober, 'probe');
+    try {
+      await ctx.planManager.savePlan(record);
+      ctx.engine.setPlanSaver(async value => {
+        if (value.id === record.id && value.status === 'queued') {
+          entered.resolve();
+          await release.promise;
+        }
+        return save(value);
+      });
+      const submitting = ctx.planManager.executePlan(record.id);
+      await entered.promise;
+      const stop = ctx.planManager.cancelAllPlans();
+      release.resolve();
+      expect(await submitting).toMatchObject({ success: true });
+      expect(await stop).toMatchObject({ success: true, activeCancelled: false, dequeuedCount: 1 });
+      expect(probe).not.toHaveBeenCalled();
+      const saved = JSON.parse(await fs.promises.readFile(path.join(ctx.plansDir, record.id + '.json'), 'utf8'));
+      expect(saved.status).toBe('ready');
+    } finally { release.resolve(); await ctx.cleanup(); }
+  });
   it('1. 排队任务可直接移出队列并重置为 ready，更新 queue_state.json', async () => {
     const ctx = await createFixture();
     try {
@@ -309,7 +414,7 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
 
       await ctx.planManager.pauseQueue();
       // 设置 busy 状态模拟当前有任务在执行中
-      (ctx.engine as any).active = { record: { id: 'busy-task' } };
+      (ctx.engine as any).active = { job: { record: { id: 'busy-task' } }, controller: new AbortController() };
 
       await ctx.planManager.executePlan(p1.id);
       await ctx.planManager.executePlan(p2.id);
@@ -342,7 +447,7 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
 
       await ctx.planManager.pauseQueue();
       // 模拟繁忙执行中
-      (ctx.engine as any).active = { record: { id: 'busy-task' } };
+      (ctx.engine as any).active = { job: { record: { id: 'busy-task' } }, controller: new AbortController() };
       await ctx.planManager.executePlan(p1.id);
       await ctx.planManager.setPriorityPlan(p1.id);
 
@@ -469,6 +574,12 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
       expect(engineState.priorityPlanId).toBe(pQueued.id);
       expect(engineState.queuedIds).toEqual([pQueued.id]);
 
+      const next = ctx.makeRecord('new-after-restart', '重启后提交');
+      await restartedManager.savePlan(next);
+      expect(await restartedManager.executePlan(next.id)).toMatchObject({ success: true, queued: true });
+      expect(restartedEngine.getActivePlanId()).toBeNull();
+      expect(restartedEngine.getPriorityPlanId()).toBe(pQueued.id);
+
       await restartedEngine.shutdown();
     } finally {
       await ctx.cleanup();
@@ -506,7 +617,7 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
 
       // 验证方案状态恢复为 ready，且未被写成 failed
       expect(ctx.engine.getActivePlanId()).toBeNull();
-      const record = await ctx.planManager.getPlan(planA.id);
+      const record = JSON.parse(await fs.promises.readFile(path.join(ctx.plansDir, planA.id + '.json'), 'utf8'));
       expect(record?.status).toBe('ready');
       expect(record?.error).toBeUndefined();
     } finally {
@@ -514,7 +625,69 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
     }
   });
 
-  it('10. FFmpeg 启动与登记竞态时触发停止：子进程安全中止不遗留孤儿', async () => {
+  it.each(['一致', '磁盘多出方案', '快照多出方案', '写入暂停快照失败'])('桌面重启后核对方案与快照（%s）', async kind => {
+    const ctx = await createFixture();
+    const a = ctx.makeRecord('restart-a', 'A');
+    const b = ctx.makeRecord('restart-b', 'B');
+    const save = (record: PlanRecord, status: PlanRecord['status']) => fs.promises.writeFile(path.join(ctx.plansDir, record.id + '.json'), JSON.stringify({ ...record, status }));
+    const file = path.join(ctx.directory, 'queue_state.json');
+    const readState = async () => JSON.parse(await fs.promises.readFile(file, 'utf8'));
+    const output = path.join(ctx.directory, 'output.mp4');
+    const runs = vi.fn(async () => ({ success: true, outputPath: output, outputPaths: [output] }));
+    const runtimes: ProcessingRuntime[] = [];
+    const createRuntime = () => {
+      const runtime = new ProcessingRuntime({ config: new ConfigService(ctx.directory), registryDirectory: ctx.registry, startupPolicy: 'restore' });
+      runtimes.push(runtime);
+      vi.spyOn(runtime.indexes.prober, 'probe').mockImplementation(ctx.prober.probe.bind(ctx.prober));
+      vi.spyOn(runtime.engine as any, 'executionSnapshot').mockReturnValue({ executeSnapshot: runs });
+      return runtime;
+    };
+    try {
+      await save(a, kind === '一致' ? 'queued' : 'ready');
+      await save(b, kind === '快照多出方案' ? 'ready' : 'queued');
+      const queuedIds = kind === '一致' ? [b.id, a.id] : kind === '快照多出方案' ? [b.id] : [];
+      await fs.promises.writeFile(file, JSON.stringify({ version: 1, queuePaused: false, priorityPlanId: null, queuedIds }));
+      const first = createRuntime();
+      const sequence: string[] = [];
+      first.engine.setStatusListener(event => { if (event.status === 'processing') sequence.push(event.planId); });
+      const saver = first.plans.saveQueueState.bind(first.plans);
+      const spy = vi.spyOn(first.plans, 'saveQueueState');
+      if (kind === '写入暂停快照失败') spy.mockRejectedValue(new Error('快照写入失败'));
+      await first.startRestoredQueue();
+      await first.startRestoredQueue();
+      if (kind === '一致') {
+        await vi.waitFor(() => expect(first.engine.getActivePlanId()).toBeNull());
+        expect(sequence).toEqual([b.id, a.id]);
+        expect(runs).toHaveBeenCalledTimes(2);
+      } else {
+        const expectedIds = kind === '快照多出方案' ? [] : [b.id];
+        expect(runs).not.toHaveBeenCalled();
+        expect(first.engine.getState()).toMatchObject({ queuePaused: true, queuedIds: expectedIds, priorityPlanId: null });
+        expect((await first.plans.details()).issues.join('')).toContain('已暂停队列');
+        if (kind === '写入暂停快照失败') {
+          expect(first.engine.getState().storageError).toContain('快照写入失败');
+          spy.mockImplementation(saver);
+          await first.engine.retryPendingWrites();
+          expect(first.engine.getState().storageError).toBeNull();
+        }
+        expect(await readState()).toMatchObject({ queuePaused: true, queuedIds: expectedIds, priorityPlanId: null });
+        await first.close();
+        const restarted = createRuntime();
+        await restarted.startRestoredQueue();
+        expect(restarted.engine.isQueuePaused()).toBe(true);
+        expect(runs).not.toHaveBeenCalled();
+        if (expectedIds.length) {
+          await restarted.plans.resumeQueue();
+          await vi.waitFor(() => expect(runs).toHaveBeenCalledTimes(1));
+          await vi.waitFor(() => expect(restarted.engine.getActivePlanId()).toBeNull());
+        } else {
+          expect((await restarted.plans.getPlan(b.id))?.status).toBe('ready');
+        }
+      }
+    } finally { await Promise.all(runtimes.map(runtime => runtime.close())); await ctx.cleanup(); }
+  });
+
+  it('10. 执行器启动期间收到取消并清理已登记的任务目录', async () => {
     const ctx = await createFixture();
     try {
       const planA = ctx.makeRecord('plan-race', '启动竞态任务');
@@ -748,7 +921,7 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
 
       await ctx.planManager.pauseQueue();
       // 模拟繁忙防止立即派发优先任务，使 p2 稳定停留在排队队列中作为优先任务
-      (ctx.engine as any).active = { record: { id: 'busy-task' } };
+      (ctx.engine as any).active = { job: { record: { id: 'busy-task' } }, controller: new AbortController() };
       await ctx.planManager.executePlan(p1.id);
       await ctx.planManager.executePlan(p2.id);
       await ctx.planManager.executePlan(p3.id);
@@ -809,7 +982,7 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
       // 此时触发真实 cancelAllPlans
       const cancelAllResult = await ctx.planManager.cancelAllPlans();
       expect(cancelAllResult.pendingFinalPreserved).toBe(true);
-      expect(cancelAllResult.message).toContain('待保存结果未破坏');
+      expect(cancelAllResult.message).toContain('结果已保留，请重试保存');
 
       // 验证成片和 pendingFinal 记录未被破坏或重置为 ready
       expect((ctx.engine as any).pendingFinal).toBe(completedRecord);
@@ -958,7 +1131,7 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
 
       await ctx.planManager.pauseQueue();
       // 模拟繁忙防止立即消费
-      (ctx.engine as any).active = { record: { id: 'busy' } };
+      (ctx.engine as any).active = { job: { record: { id: 'busy' } }, controller: new AbortController() };
 
       await ctx.planManager.executePlan(p1.id);
       await ctx.planManager.executePlan(p2.id);
@@ -1011,7 +1184,7 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
 
         // 此时 active 已经同步赋值，且 activeRunPromise 已经同步创建
         expect(ctx.engine.getActivePlanId()).toBe(planA.id);
-        expect((ctx.engine as any).activeRunPromise).not.toBeNull();
+        expect(ctx.engine.getCurrentRunId()).not.toBeNull();
 
         // 触发停止
         const cancelPromise = ctx.planManager.cancelPlan(planA.id);
@@ -1031,39 +1204,6 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
       }
     });
 
-    it('专项 2: 素材探测阶段触发停止', async () => {
-      const ctx = await createFixture();
-      try {
-        const planA = ctx.makeRecord('plan-probe-cancel', '探测中停止任务');
-        await ctx.planManager.savePlan(planA);
-
-        const probeStarted = deferred<void>();
-        const probeAbortDeferred = deferred<void>();
-
-        (ctx.prober as any).probe = vi.fn().mockImplementation(async (_source: string, signal?: AbortSignal) => {
-          probeStarted.resolve();
-          if (signal) {
-            signal.addEventListener('abort', () => probeAbortDeferred.resolve());
-          }
-          await probeAbortDeferred.promise;
-          throw new Error('操作已取消');
-        });
-
-        void ctx.planManager.executePlan(planA.id);
-        await probeStarted.promise;
-        expect(ctx.engine.getActivePlanId()).toBe(planA.id);
-
-        const cancelResult = await ctx.planManager.cancelPlan(planA.id);
-        expect(cancelResult.success).toBe(true);
-
-        expect(ctx.engine.getActivePlanId()).toBeNull();
-        const record = await ctx.planManager.getPlan(planA.id);
-        expect(record?.status).toBe('ready');
-        expect(record?.error).toBeUndefined();
-      } finally {
-        await ctx.cleanup();
-      }
-    });
 
     it('专项 3: queue_state.json 写入失败时提交任务，验证不丢失任务', async () => {
       const ctx = await createFixture();
@@ -1106,9 +1246,14 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
         await ctx.planManager.executePlan(planB.id);
 
         // 模拟排队方案恢复 ready 成功，但在 cancelAll 最后的 saveQueueState 失败
+        const queueFile = path.join(ctx.directory, 'queue_state.json');
+        const readState = async () => JSON.parse(await fs.promises.readFile(queueFile, 'utf8'));
+        expect(await readState()).toMatchObject({ queuePaused: true, queuedIds: [planA.id, planB.id] });
+        const probe = vi.spyOn(ctx.prober, 'probe');
+        let diskFailed = true;
         const originalSaveState = ctx.planManager.saveQueueState.bind(ctx.planManager);
         vi.spyOn(ctx.planManager, 'saveQueueState').mockImplementation(async (state: any) => {
-          if (state.queuedIds.length === 0) {
+          if (diskFailed && state.queuedIds.length === 0) {
             throw new Error('EIO: 磁盘故障导致快照写入失败');
           }
           return originalSaveState(state);
@@ -1119,6 +1264,18 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
         expect(result.success).toBe(false);
         expect(result.failedPlanIds).toContain('queue_state');
         expect(result.errors?.some(e => e.includes('快照写入失败'))).toBe(true);
+        expect(ctx.engine.getState().storageError).toContain('快照写入失败');
+        for (const id of [planA.id, planB.id]) {
+          expect(JSON.parse(await fs.promises.readFile(path.join(ctx.plansDir, id + '.json'), 'utf8')).status).toBe('ready');
+        }
+        expect(await readState()).toMatchObject({ queuedIds: [planA.id, planB.id] });
+        await expect(ctx.engine.retryPendingWrites()).rejects.toThrow('EIO');
+        expect(ctx.engine.getState().storageError).toBeTruthy();
+        diskFailed = false;
+        await ctx.engine.retryPendingWrites();
+        expect(await readState()).toMatchObject({ queuedIds: [], priorityPlanId: null, queuePaused: true });
+        expect(ctx.engine.getState().storageError).toBeNull();
+        expect(probe).not.toHaveBeenCalled();
       } finally {
         await ctx.cleanup();
       }
@@ -1135,7 +1292,7 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
         await ctx.planManager.savePlan(p3);
 
         await ctx.planManager.pauseQueue();
-        (ctx.engine as any).active = { record: { id: 'busy' } };
+        (ctx.engine as any).active = { job: { record: { id: 'busy' } }, controller: new AbortController() };
         await ctx.planManager.executePlan(p1.id);
         await ctx.planManager.executePlan(p2.id);
         await ctx.planManager.executePlan(p3.id);
@@ -1660,7 +1817,7 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
         // 验证引擎进入存储保护状态
         const state = ctx.engine.getState();
         expect(state.storageError).not.toBeNull();
-        expect(state.storageError).toContain('临时资产清理未完成，且方案状态持久化为 failed 失败');
+        expect(state.storageError).toContain('临时资产目录物理清理失败且方案状态保存失败');
 
         // 验证活动执行上下文已被安全释放
         expect(ctx.engine.getActivePlanId()).toBeNull();

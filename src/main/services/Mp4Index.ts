@@ -17,6 +17,14 @@ function boxes(data: Buffer): Box[] {
   return result;
 }
 const get = (list: Box[], type: string) => list.find(b => b.type === type)?.data;
+function timeScale(box: Buffer | undefined, name: string) {
+  if (!box || ![0, 1].includes(box[0])) throw new Error(`MP4 ${name} 缺失或版本无效`);
+  const offset = box[0] === 1 ? 20 : 12;
+  if (box.length < offset + 4) throw new Error(`MP4 ${name} 不完整`);
+  const scale = box.readUInt32BE(offset);
+  if (!scale) throw new Error(`MP4 ${name} 时间刻度无效`);
+  return scale;
+}
 /** 读取非分片 MP4 的时间表，跳过 mdat；修复成品索引丢失时也无需重新解码整片。 */
 export async function readMp4Keyframes(file: string, info: ProbedFile, signal?: AbortSignal): Promise<KeyframePoint[] | undefined> {
   const f = await fs.promises.open(file, 'r');
@@ -40,19 +48,23 @@ export async function readMp4Keyframes(file: string, info: ProbedFile, signal?: 
     }
     if (!movie) return;
     const top = boxes(movie), mvhd = get(top, 'mvhd'); if (!mvhd || get(top, 'mvex')) return;
-    const movieScale = mvhd.readUInt32BE(mvhd[0] === 1 ? 20 : 12);
+    const movieScale = timeScale(mvhd, '影片时间头 (mvhd)');
     const tracks = top.filter(b => b.type === 'trak').map(b => boxes(b.data)).filter(t => { const media = get(t, 'mdia'); return media && get(boxes(media), 'hdlr')?.toString('ascii', 8, 12) === 'vide'; });
     if (tracks.length !== 1 || info.streams.filter(s => s.type === 'video').length !== 1) return;
-    const track = tracks[0], media = boxes(get(track, 'mdia')!), mdhd = get(media, 'mdhd')!;
-    const scale = mdhd.readUInt32BE(mdhd[0] === 1 ? 20 : 12); if (!scale || !movieScale) throw new Error('MP4 时间刻度无效');
+    const track = tracks[0], media = boxes(get(track, 'mdia')!);
+    const scale = timeScale(get(media, 'mdhd'), '轨道时间头 (mdhd)');
     const minf = get(media, 'minf'); if (!minf) return;
     const table = get(boxes(minf), 'stbl'); if (!table) return;
     const samples = boxes(table), stts = get(samples, 'stts'), stsz = get(samples, 'stsz'), ctts = get(samples, 'ctts'), stss = get(samples, 'stss');
     if (!stts || !stsz) return;
+    if (stsz.length < 12) throw new Error('MP4 样本大小表不完整');
+    const count = stsz.readUInt32BE(8);
+    if (!count) throw new Error('MP4 视频样本表没有样本');
     let offset = rational(0n, 1n);
     const edts = get(track, 'edts');
     if (edts) {
       const elst = get(boxes(edts), 'elst'); if (!elst || ![0, 1].includes(elst[0])) return;
+      if (elst.length < 8) throw new Error('MP4 编辑时间表不完整');
       const wide = elst[0] === 1, count = elst.readUInt32BE(4), step = wide ? 20 : 12;
       if (elst.length !== 8 + count * step) throw new Error('MP4 编辑时间表不完整');
       let empty = 0n, mediaEdits = 0;
@@ -64,10 +76,14 @@ export async function readMp4Keyframes(file: string, info: ProbedFile, signal?: 
         else { if (++mediaEdits !== 1 || i !== count - 1) return; offset = subtractTime(rational(empty, BigInt(movieScale)), rational(start, BigInt(scale))); }
       }
     }
-    const count = stsz.readUInt32BE(8), keys = stss ? Array.from({ length: stss.readUInt32BE(4) }, (_, i) => stss.readUInt32BE(8 + i * 4)) : undefined;
+    if (stss && (stss.length < 8 || stss.length !== 8 + stss.readUInt32BE(4) * 4)) throw new Error('MP4 关键帧样本表不完整');
+    const keys = stss ? Array.from({ length: stss.readUInt32BE(4) }, (_, i) => stss.readUInt32BE(8 + i * 4)) : undefined;
     if (keys?.some((n, i) => n < 1 || n > count || (i && n <= keys[i - 1]))) throw new Error('MP4 关键帧样本编号无效');
     const runs = (b: Buffer, signed = false) => {
-      const n = b.readUInt32BE(4); if (b.length !== 8 + n * 8) throw new Error('MP4 时间表长度无效');
+      if (b.length < 8) throw new Error('MP4 时间表不完整');
+      const n = b.readUInt32BE(4);
+      if (!n) throw new Error('MP4 时间表没有条目');
+      if (b.length !== 8 + n * 8) throw new Error('MP4 时间表长度无效');
       const r = Array.from({ length: n }, (_, i) => ({ count: b.readUInt32BE(8 + i * 8), value: signed ? b.readInt32BE(12 + i * 8) : b.readUInt32BE(12 + i * 8) }));
       if (r.some(x => !x.count) || r.reduce((sum, x) => sum + x.count, 0) !== count) throw new Error('MP4 样本与时间表数量不符'); return r;
     };

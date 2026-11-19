@@ -7,6 +7,9 @@ import { PlanRecordStore } from './PlanRecordStore';
 import { randomUUID } from 'crypto';
 import { fileIdentityAsync } from './MediaTools';
 
+const stoppingMessage = '当前正在执行全部停止，未接受新任务';
+const obsoleteSubmission = '本批剩余提交已停止';
+
 export class PlanManager {
   private store: PlanRecordStore;
   private queueStateFile: string;
@@ -14,6 +17,9 @@ export class PlanManager {
   private issues: string[] = [];
   private deleting = new Set<string>();
   private operations: Promise<unknown> = Promise.resolve();
+  private submissionGeneration = 0;
+  private stopping?: Promise<ExecutionCancelAllResult>;
+  private initialized = false;
   private listener?: (change: PlanChange) => void;
   private confirmations = new Map<string, { id: string; record: string; identity: string }>();
   readonly ready: Promise<void>;
@@ -22,7 +28,7 @@ export class PlanManager {
     const plansDir = path.basename(resolved) === 'plans' ? resolved : path.join(resolved, 'plans');
     this.store = new PlanRecordStore(plansDir);
     this.queueStateFile = path.join(path.dirname(plansDir), 'queue_state.json');
-    this.ready = this.store.initialize().then(() => this.scan(true));
+    this.ready = this.store.initialize().then(() => this.scan(true)).then(() => { this.initialized = true; });
     const indexes = prober.store;
     if (indexes) {
       const notifyIssues = () => { if (indexes.issues.length) this.listener?.({ issuesToAdd: [...indexes.issues] }); };
@@ -30,6 +36,7 @@ export class PlanManager {
       void indexes.ready.then(notifyIssues, notifyIssues);
     }
     this.engine.setPlanSaver?.(record => this.persist(record));
+    this.engine.setPlanReader?.(id => this.records.get(id));
     this.engine.setQueueStateSaver?.(state => this.saveQueueState(state));
     this.engine.setQueueStateListener?.(state => {
       void this.saveQueueState(state).catch(err => console.warn('后台快照保存失败：', err));
@@ -44,13 +51,15 @@ export class PlanManager {
       const content = await fs.promises.readFile(this.queueStateFile, 'utf8');
       try {
         const parsed = JSON.parse(content);
-        if (parsed.version === 1 && typeof parsed.queuePaused === 'boolean' && Array.isArray(parsed.queuedIds)) {
+        if (parsed.version === 1 && typeof parsed.queuePaused === 'boolean'
+          && Array.isArray(parsed.queuedIds) && parsed.queuedIds.every((id: unknown) => typeof id === 'string')
+          && (parsed.priorityPlanId === null || typeof parsed.priorityPlanId === 'string')) {
           return {
             state: {
               version: 1,
               queuePaused: parsed.queuePaused,
-              queuedIds: parsed.queuedIds.filter((id: any) => typeof id === 'string'),
-              priorityPlanId: typeof parsed.priorityPlanId === 'string' ? parsed.priorityPlanId : null,
+              queuedIds: parsed.queuedIds,
+              priorityPlanId: parsed.priorityPlanId,
             },
             degraded: false,
           };
@@ -111,33 +120,27 @@ export class PlanManager {
       this.engine.initQueueState?.(false, null, []);
     } else if (startup) {
       const { state, degraded } = await this.readQueueState();
-      const validRecordMap = new Map([...next.entries()].filter(([_, r]) => r.status === 'queued'));
-      // 关键安全降级：快照缺失或损坏但存在 queued 任务时，安全降级为暂停，不能意外自动派发
-      const effectivePaused = (degraded && validRecordMap.size > 0) ? true : state.queuePaused;
-      const effectivePriority = (degraded && validRecordMap.size > 0) ? null : state.priorityPlanId;
-
-      const orderedIds = state.queuedIds.filter(id => validRecordMap.has(id));
-      for (const id of validRecordMap.keys()) {
-        if (!orderedIds.includes(id)) orderedIds.push(id);
-      }
+      const queued = new Map([...next.entries()].filter(([, record]) => record.status === 'queued'));
+      const snapshotIds = new Set(state.queuedIds);
+      const mismatch = degraded ? queued.size > 0 || state.queuePaused
+        : snapshotIds.size !== state.queuedIds.length || snapshotIds.size !== queued.size
+          || state.queuedIds.some(id => !queued.has(id)) || (state.priorityPlanId !== null && !snapshotIds.has(state.priorityPlanId));
+      const orderedIds = mismatch
+        ? [...[...snapshotIds].filter(id => queued.has(id)), ...[...queued.keys()].filter(id => !snapshotIds.has(id))]
+        : state.queuedIds;
       for (const id of orderedIds) {
-        const record = validRecordMap.get(id);
-        if (record && !this.engine.isAccepted(id)) {
-          this.engine.loadQueuedPlan?.(record, this.prober);
-        }
+        this.engine.loadQueuedPlan(queued.get(id)!, this.prober);
       }
-      const priorityId = (effectivePriority && orderedIds.includes(effectivePriority)) ? effectivePriority : null;
-      this.engine.initQueueState?.(effectivePaused, priorityId, orderedIds);
-      if (degraded && validRecordMap.size > 0) {
-        await this.saveQueueState({
-          queuePaused: effectivePaused,
-          priorityPlanId: priorityId,
-          queuedIds: orderedIds,
-        }).catch(e => console.warn('降级快照持久化失败：', e));
+      this.engine.initQueueState(mismatch || state.queuePaused, mismatch ? null : state.priorityPlanId, orderedIds);
+      if (mismatch) {
+        issues.push('队列快照与方案记录不一致，已暂停队列，请检查后手动恢复');
+        await this.saveQueueState({ queuePaused: true, priorityPlanId: null, queuedIds: orderedIds })
+          .catch(error => this.engine.queueStateWriteFailed(error));
       }
     }
   }
   async listPlans(): Promise<PlanRecord[]> { await this.ready; return structuredClone([...this.records.values()].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))); }
+  async finishWrites() { await this.ready.catch(() => {}); await this.operations; }
   async refreshPlans(): Promise<PlanListResult> { await this.ready; await this.serial(async () => { await this.store.initialize(); await this.scan(); }); return this.details(); }
   async details(): Promise<PlanListResult> { return { records: await this.listPlans(), issues: [...this.issues, ...(this.prober.store?.issues || [])] }; }
   async getPlan(id: string) { await this.ready; return structuredClone(this.records.get(id) || null); }
@@ -195,18 +198,27 @@ export class PlanManager {
       await this.ready;
       return await this.serial(async () => {
         const deleted = await this.store.delete(id);
-        this.records.delete(id); this.listener?.({ deletedId: id }); return deleted;
+        this.records.delete(id);
+        this.engine.forgetExecution(id);
+        this.listener?.({ deletedId: id });
+        return deleted;
       });
     } catch (error) { if (removed) await this.engine.restoreQueued(removed).catch(() => {}); throw error; }
     finally { this.deleting.delete(id); }
   }
-  async submitDraft(record: PlanRecord, saveContent = true) {
+  private checkSubmission(generation: number) {
+    if (generation !== this.submissionGeneration) throw new Error(obsoleteSubmission);
+    if (this.stopping) throw new Error(stoppingMessage);
+  }
+  async submitDraft(record: PlanRecord, saveContent = true, generation = this.submissionGeneration) {
+    this.checkSubmission(generation);
     await this.ready;
     if (this.deleting.has(record.id)) throw new Error('方案正在删除');
     this.store.validate(record);
     if (this.prober.store && !record.compressionOnly) {
       if (!record.sourceIdentity) throw new Error('素材对应关系待确认，请回载方案确认后执行');
       if (record.sourceIdentity !== await fileIdentityAsync(record.sourcePath)) throw new Error('素材已变化，旧切点未执行');
+      this.checkSubmission(generation);
       if (saveContent) record = await this.savePlan(record);
     }
     await fs.promises.access(record.sourcePath);
@@ -217,32 +229,44 @@ export class PlanManager {
         if (!current || current.contentRevision !== record.contentRevision || current.sourceIdentity !== record.sourceIdentity) throw new Error('方案已变化，未执行旧内容，请重新回载');
       }
       // 在串行边界内同步占用执行状态，持久化在退出该边界后完成。
+      this.checkSubmission(generation);
       return { pending: this.engine.submitPlan(record, this.prober) };
     });
     return { ...await accepted.pending, contentRevision: record.contentRevision };
   }
-  async executePlan(id: string) {
-    const record = await this.getPlan(id);
-    if (!record) return { success: false, message: '方案文件不存在' };
-    try { const result = await this.submitDraft(record, false); return { success: true, message: result.queued ? '已加入后台排队队列' : '已启动后台剪辑', ...result }; }
+  async executePlan(id: string, generation = this.submissionGeneration) {
+    try {
+      this.checkSubmission(generation);
+      const record = await this.getPlan(id);
+      if (!record) return { success: false, message: '方案文件不存在' };
+      const result = await this.submitDraft(record, false, generation);
+      return { success: true, message: result.queued ? '已加入后台排队队列' : '已启动后台剪辑', ...result };
+    }
     catch (error) { return { success: false, message: String(error) }; }
   }
   async batchExecute() {
+    const generation = this.submissionGeneration;
+    if (this.stopping) return { total: 0, queued: 0, errors: [stoppingMessage] };
     const plans = (await this.listPlans()).filter(record => record.status === 'ready');
-    let queued = 0; const errors: string[] = [];
-    for (const plan of plans) { const result = await this.executePlan(plan.id); if (result.success) queued++; else errors.push(`${plan.title}：${result.message}`); }
-    return { total: plans.length, queued, errors };
+    return this.executeBatch(plans.map(plan => plan.id), generation);
   }
-  async executeSelected(ids: string[]) {
-    const unique = [...new Set(ids)];
+  executeSelected(ids: string[]) {
+    return this.executeBatch([...new Set(ids)], this.submissionGeneration);
+  }
+  private async executeBatch(ids: string[], generation: number) {
+    if (this.stopping && generation === this.submissionGeneration) return { total: ids.length, queued: 0, errors: [stoppingMessage] };
     let queued = 0; const errors: string[] = [];
-    for (const id of unique) {
+    for (const id of ids) {
+      if (generation !== this.submissionGeneration) { errors.push(obsoleteSubmission); break; }
       const record = await this.getPlan(id);
+      if (generation !== this.submissionGeneration) { errors.push(obsoleteSubmission); break; }
       if (!record || !['ready', 'failed'].includes(record.status)) { errors.push(`${record?.title || id}：当前不可提交`); continue; }
-      const result = await this.executePlan(id);
-      if (result.success) queued++; else errors.push(`${record.title}：${result.message}`);
+      const result = await this.executePlan(id, generation);
+      if (result.success) queued++;
+      else if (generation !== this.submissionGeneration) { errors.push(obsoleteSubmission); break; }
+      else errors.push(`${record.title}：${result.message}`);
     }
-    return { total: unique.length, queued, errors };
+    return { total: ids.length, queued, errors };
   }
   async pauseQueue(): Promise<void> {
     await this.ready;
@@ -257,8 +281,8 @@ export class PlanManager {
     return this.engine.setPriorityPlan(planId);
   }
   async cancelPlan(id: string): Promise<ExecutionCancelResult> {
-    await this.ready;
-    if (this.engine.getActivePlanId() === id) {
+    if (!this.initialized) await this.ready;
+    if (this.engine.getActivePlanId() === id || this.engine.hasPendingFinal(id)) {
       return this.engine.cancelActivePlan(id);
     }
     const res = await this.engine.cancelQueuedPlan(id);
@@ -267,8 +291,14 @@ export class PlanManager {
     }
     return res;
   }
-  async cancelAllPlans(): Promise<ExecutionCancelAllResult> {
-    await this.ready;
-    return this.engine.cancelAll();
+  cancelAllPlans(): Promise<ExecutionCancelAllResult> {
+    if (this.stopping) return this.stopping;
+    this.submissionGeneration++;
+    let complete!: (result: Promise<ExecutionCancelAllResult>) => void;
+    const stopping = new Promise<ExecutionCancelAllResult>(resolve => { complete = resolve; })
+      .finally(() => { this.stopping = undefined; });
+    this.stopping = stopping;
+    complete(this.initialized ? this.engine.cancelAll() : this.ready.then(() => this.engine.cancelAll()));
+    return stopping;
   }
 }

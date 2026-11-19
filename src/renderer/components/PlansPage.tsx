@@ -43,6 +43,7 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
   const [planToStop, setPlanToStop] = useState<PlanRecord | null>(null);
   const [confirmCancelAll, setConfirmCancelAll] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
+  const [retryingSave, setRetryingSave] = useState(false);
 
   useEffect(() => setPage(1), [filter]);
   useEffect(() => setSelectedIds([]), [filter, page]);
@@ -137,10 +138,12 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
     if (!window.electronAPI) return;
     try {
       const result = await window.electronAPI.cancelPlanExecution(planId);
-      if (result.success) {
+      if (result.message) {
+        setNotice(result.message);
+      } else if (result.success) {
         setNotice('方案已移出队列并恢复为待执行状态');
       } else {
-        setNotice(`移出队列失败：${result.message || ''}`);
+        setNotice('移出队列失败');
       }
     } catch (err) {
       setNotice(`移出队列失败：${String(err)}`);
@@ -154,10 +157,12 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
     setActionLoading(true);
     try {
       const result = await window.electronAPI.cancelPlanExecution(target.id);
-      if (result.success) {
+      if (result.message) {
+        setNotice(result.message);
+      } else if (result.success) {
         setNotice(`已停止方案《${target.title}》并清理临时资产`);
       } else {
-        setNotice(`停止未完成：${result.message || ''}`);
+        setNotice('停止未完成');
       }
     } catch (err) {
       setNotice(`停止执行异常：${String(err)}`);
@@ -172,11 +177,30 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
     setActionLoading(true);
     try {
       const result = await window.electronAPI.cancelAllPlanExecutions();
-      setNotice(result.message || '已全部停止');
+      setNotice(result.message || `已停止 ${Number(result.activeCancelled) + result.dequeuedCount} 项`);
     } catch (err) {
       setNotice(`全部停止异常：${String(err)}`);
     } finally {
       setActionLoading(false);
+    }
+  };
+
+  const handleRetrySave = async () => {
+    const api = window.electronAPI;
+    if (!api || retryingSave) return;
+    const pending = engine.pendingResultMessage;
+    setRetryingSave(true);
+    try {
+      await api.retryPendingWrites();
+      const saved = pending?.replace(/。结果已保留，请重试保存$/, '。导出结果已保存') ?? '保存成功';
+      setNotice(current => {
+        if (pending && current.includes(pending)) return current.replace(pending, () => saved);
+        return current === notice ? saved : current;
+      });
+    } catch (error) {
+      setNotice(String(error));
+    } finally {
+      setRetryingSave(false);
     }
   };
 
@@ -224,6 +248,8 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
   const completedCount = plans.filter((p) => p.status === 'completed').length;
   const failedCount = plans.filter((p) => p.status === 'failed').length;
   const queuedCount = plans.filter(p => p.status === 'queued').length;
+  const canCancelAll = batchRunning || Boolean(engine.activePlanId || engine.queuedIds.length || engine.priorityPlanId);
+  const pendingResult = engine.pendingResultMessage;
   const pages = Math.max(1, Math.ceil(filteredPlans.length / 50)), visiblePage = Math.min(page, pages);
   const visiblePlans = filteredPlans.slice((visiblePage - 1) * 50, visiblePage * 50);
   useEffect(() => {
@@ -234,7 +260,19 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
   return (
     <div className="flex-1 h-full overflow-y-auto px-8 py-6">
       <div className="max-w-[1360px] mx-auto space-y-6">
-        {(notice || error || engine.storageError) && <div role="status" className="p-3 rounded-xl bg-amber-500/10 text-amber-200 text-xs break-words">{engine.storageError || error || notice}{engine.storageError && <button className="ml-3 underline" onClick={() => window.electronAPI?.retryPendingWrites().catch(error => setNotice(String(error)))}>重试保存并继续队列</button>}</div>}
+        {(notice || error || engine.storageError || pendingResult || retryingSave) && (
+          <div role="status" className="space-y-1.5 p-3 rounded-xl bg-amber-500/10 text-amber-200 text-xs break-words">
+            {engine.storageError && <p>{engine.storageError}</p>}
+            {pendingResult && !notice.includes(pendingResult) && <p>{pendingResult}</p>}
+            {notice && <p>{notice}</p>}
+            {error && <p>{error}</p>}
+            {(engine.storageError || retryingSave) && (
+              <button type="button" className="underline disabled:opacity-60" disabled={retryingSave} onClick={handleRetrySave}>
+                重试保存并继续队列
+              </button>
+            )}
+          </div>
+        )}
         {issues.length > 0 && <details className="p-3 text-amber-200 bg-amber-500/10 rounded-xl text-xs"><summary>方案恢复与读取提示（{issues.length}）</summary>{issues.map((issue, index) => <p className="mt-2 break-all" key={index}>{issue}</p>)}</details>}
         {/* 顶部标题与控制栏 */}
         <div className="flex items-center justify-between pb-6 border-b border-white/10">
@@ -362,10 +400,10 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
 
             {/* 全局全部停止按钮 */}
             <button
-              disabled={actionLoading || (!engine.activePlanId && queuedCount === 0 && !engine.priorityPlanId)}
+              disabled={actionLoading || !canCancelAll}
               onClick={() => setConfirmCancelAll(true)}
               className="px-3 py-2 rounded-xl bg-rose-600/20 hover:bg-rose-600 disabled:opacity-30 disabled:cursor-not-allowed text-rose-300 hover:text-white border border-rose-500/30 text-xs font-bold flex items-center gap-1.5 transition-all active:scale-95"
-              title="中断当前正在执行的任务并清空所有排队"
+              title="停止当前批量提交与运行中的任务，并移出所有排队任务"
             >
               <Square className="w-3.5 h-3.5 fill-current" />
               <span>全部停止</span>
@@ -546,8 +584,8 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
                       </div>
                     )}
 
-                    {/* 产物路径展示 (已完成时醒目展示 + 一键定位) */}
-                    {isCompleted && plan.outputPath && (
+                    {/* 已发布的成品可直接定位，包括停止或失败时保留的文件。 */}
+                    {(isCompleted || Boolean(plan.outputPaths?.length)) && plan.outputPath && (
                       <div className="mb-3 p-2 rounded-xl bg-emerald-950/30 border border-emerald-500/20 text-[11px] font-mono text-emerald-300 flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 truncate">
                           <FolderOpen className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
@@ -854,7 +892,7 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
                   确认全部停止？
                 </h3>
                 <p className="text-xs text-zinc-300 mb-2 leading-relaxed">
-                  即将建立全部停止屏障，中断正在运行的导出任务并清空所有排队与优先任务。
+                  正在提交的批次将停止接收剩余方案，运行中的导出会停止，排队与优先任务将移出队列。
                 </p>
                 <p className="text-[11px] text-zinc-400 leading-normal">
                   所有未完成任务将安全清理临时切片并恢复为待执行状态；已完成导出并生成成片的任务将受到完好保护，不会被重置。

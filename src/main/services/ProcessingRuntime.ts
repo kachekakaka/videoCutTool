@@ -13,7 +13,8 @@ export class ProcessingRuntime {
   readonly indexes: MediaIndexService;
   readonly engine: MediaCuttingEngine;
   readonly plans: PlanManager;
-  constructor(options: { config: ConfigService; registryDirectory: string; startupPolicy: 'restore' | 'new-only' }) {
+  private restoredQueueStarted = false;
+  constructor(private options: { config: ConfigService; registryDirectory: string; startupPolicy: 'restore' | 'new-only' }) {
     this.config = options.config;
     this.maintenance = new CacheMaintenanceService(options.registryDirectory, { busy: () => Boolean(this.engine?.getActivePlanId()) || hasActiveMediaProcesses() });
     this.maintenance.protect(this.config.getConfigPath(), path.join(this.config.getDataDirectory(), 'plans'));
@@ -24,9 +25,21 @@ export class ProcessingRuntime {
     this.engine.setInputProvider((file, signal) => this.indexes.prober.input(file, signal));
     this.plans = new PlanManager(this.config.getDataDirectory(), this.engine, this.indexes.prober, options.startupPolicy);
   }
+  async startRestoredQueue() {
+    await this.plans.ready;
+    if (this.options.startupPolicy !== 'restore' || this.restoredQueueStarted) return;
+    this.restoredQueueStarted = true;
+    this.engine.startRestoredQueue();
+  }
   async close() {
-    const results = await Promise.allSettled([this.engine.shutdown(), this.indexes.prober.shutdown(), this.indexes.streams.shutdown()]);
+    const results = await Promise.allSettled([
+      this.engine.shutdown(),
+      this.indexes.prober.shutdown(),
+      this.indexes.streams.shutdown(),
+      this.indexes.store.ready.catch(() => {}),
+    ]);
     await this.maintenance.close();
+    await this.plans.finishWrites();
     const failed = results.find(result => result.status === 'rejected');
     if (failed?.status === 'rejected') throw failed.reason;
   }

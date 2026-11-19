@@ -4,6 +4,7 @@ import { AppConfig, DEFAULT_APP_CONFIG } from '../../shared/types';
 import { CompressConfig } from '../../shared/types';
 import { resolveOutputBatch, resolveOutputDirectory } from './OutputPathResolver';
 import { resolveFormats } from './MediaFormatResolver';
+import { acquireDataDirectory } from './DataDirectoryLock';
 
 export class ConfigService {
   private configPath: string;
@@ -18,6 +19,17 @@ export class ConfigService {
   }
   private static assertDesktopDirectory(directory: string) {
     if (fs.existsSync(path.join(directory, '.videocuttool-cli.json'))) throw new Error('CLI 专用数据目录不能绑定到桌面，请选择独立目录');
+  }
+
+  static async openDesktopDirectory(exeDir: string, dataDir: string, writePointer: boolean) {
+    const lock = await acquireDataDirectory(dataDir);
+    try {
+      const config = writePointer ? ConfigService.setupDataDirectory(exeDir, lock.directory) : new ConfigService(lock.directory);
+      return { config, close: lock.close };
+    } catch (error) {
+      await lock.close();
+      throw error;
+    }
   }
 
   /**

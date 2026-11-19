@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { parseArguments } from '../src/main/cli/arguments';
 import { acquireCliDirectory } from '../src/main/cli/DataDirectory';
 import { ConfigService } from '../src/main/services/ConfigService';
+import { caseDirectory } from './caseDirectory';
 
 const root = path.resolve('../videoCutTool_tmp/20261117-cli/unit');
 const common = ['--input', path.join(root, '中文 空格 & [原片].mp4'), '--output', path.join(root, '成品.mp4'), '--data-dir', path.join(root, 'data')];
@@ -45,5 +46,24 @@ describe('CLI 参数和数据目录', () => {
     const second = await acquireCliDirectory(alias); await second.close();
     const desktop = await fs.promises.mkdtemp(path.join(root, 'desktop-')); new ConfigService(desktop);
     await expect(acquireCliDirectory(desktop)).rejects.toMatchObject({ code: 'DATA_DIRECTORY_INVALID' });
+  });
+  it('不同桌面宿主共享数据目录锁，第二个宿主不会写入工作区指向', async () => {
+    const directory = await caseDirectory(root, 'desktop-lock-');
+    const firstHost = path.join(directory, 'first'), secondHost = path.join(directory, 'second');
+    const data = path.join(directory, 'data'), alias = path.join(directory, 'alias');
+    await Promise.all([firstHost, secondHost, data].map(item => fs.promises.mkdir(item)));
+    await fs.promises.symlink(data, alias, 'junction');
+    const first = await ConfigService.openDesktopDirectory(firstHost, data, true);
+    try {
+      first.config.saveConfig({ notifyOnExportComplete: false });
+      await expect(ConfigService.openDesktopDirectory(secondHost, alias, true)).rejects.toMatchObject({ code: 'DIRECTORY_BUSY' });
+      expect(fs.existsSync(path.join(secondHost, 'workspace.json'))).toBe(false);
+      const independent = await ConfigService.openDesktopDirectory(secondHost, path.join(directory, 'independent'), false);
+      await independent.close();
+      await expect(acquireCliDirectory(alias)).rejects.toMatchObject({ code: 'DIRECTORY_BUSY' });
+    } finally { await first.close(); }
+    const second = await ConfigService.openDesktopDirectory(secondHost, alias, true);
+    try { expect(second.config.getConfig().notifyOnExportComplete).toBe(false); }
+    finally { await second.close(); }
   });
 });

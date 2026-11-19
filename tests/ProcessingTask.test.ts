@@ -9,11 +9,11 @@ import { PlanRecord } from '../src/shared/types';
 import { ProcessingRequest } from '../src/shared/processingTask';
 import { PlanManager } from '../src/main/services/PlanManager';
 import * as MediaTools from '../src/main/services/MediaTools';
+import { caseDirectory } from './caseDirectory';
 
 afterEach(() => vi.restoreAllMocks());
 async function fixture() {
-  const root = path.resolve('../videoCutTool_tmp/20261117-cli/unit'); await fs.promises.mkdir(root, { recursive: true });
-  const directory = await fs.promises.mkdtemp(path.join(root, 'service-'));
+  const directory = await caseDirectory(path.resolve('../videoCutTool_tmp/20261117-cli/unit'), 'service-');
   const runtime = new ProcessingRuntime({ config: new ConfigService(directory), registryDirectory: path.join(directory, 'registry'), startupPolicy: 'new-only' });
   await runtime.plans.ready;
   const source = path.join(directory, 'source.mp4'); await fs.promises.writeFile(source, 'fixture');
@@ -86,6 +86,45 @@ describe('公共任务完成与存储故障边界', () => {
     x.execute.mockImplementation(async () => { x.service.cancel(); return { success: true, outputPath: x.output, outputPaths: [x.output] }; });
     try { expect(await x.service.submit(x.request)).toMatchObject({ ok: false, status: 'cancelled', outputPaths: [x.output] }); }
     finally { await x.runtime.close(); }
+  });
+  it.each([false, true])('失败结果正在写入时取消，返回失败和已发布路径（写入失败=%s）', async writeFailed => {
+    const x = await fixture();
+    const message = '磁盘空间不足，已有一份完整成品';
+    x.execute.mockResolvedValue({ success: false, error: message, outputPath: x.output, outputPaths: [x.output] });
+    const persist = (x.runtime.plans as any).persist.bind(x.runtime.plans);
+    x.runtime.engine.setPlanSaver(async record => {
+      if (record.status === 'failed') {
+        x.service.cancel();
+        await Promise.resolve();
+        if (writeFailed) throw new Error('记录写入故障');
+      }
+      return persist(record);
+    });
+    try {
+      const result = await x.service.submit(x.request);
+      expect(result).toMatchObject({ status: 'failed', outputPaths: [x.output], error: { code: writeFailed ? 'STORAGE_FAILED' : 'EXECUTION_FAILED' } });
+      if (writeFailed) expect(x.runtime.engine.getExecutionSnapshot(result.taskId!).pendingFinal).toMatchObject({ status: 'failed', error: message });
+      else expect(result.error?.message).toBe(message);
+      expect(x.execute).toHaveBeenCalledTimes(1);
+    } finally { await x.runtime.close(); }
+  });
+
+  it('同进程导出并删除不同方案后释放执行结果，保留方案仍可读取', async () => {
+    const x = await fixture();
+    try {
+      const initial = (x.runtime.engine as any).readers.size;
+      for (let index = 0; index < 6; index++) {
+        const service = new ProcessingTaskService(x.runtime);
+        vi.spyOn(service as any, 'prepare').mockImplementation(async () => ({ ...x.record, id: (service as any).currentId }));
+        const result = await service.submit(x.request);
+        const id = result.taskId!;
+        expect(x.runtime.engine.getExecutionSnapshot(id)).toMatchObject({ completedPersisted: true, outputPaths: [x.output] });
+        expect((x.runtime.engine as any).readers.size).toBe(initial);
+        await x.runtime.plans.deletePlan(id);
+        expect(x.runtime.engine.getExecutionSnapshot(id)).toMatchObject({ record: undefined, outputPaths: [] });
+      }
+      expect((x.runtime.engine as any).readers.size).toBe(initial);
+    } finally { await x.runtime.close(); }
   });
   it('目标侧根正被其他进程使用，返回目录占用而非通用执行失败', async () => {
     const x = await fixture(); x.execute.mockRejectedValue(new Error('导出目录正由其他进程使用或无法确认归属'));

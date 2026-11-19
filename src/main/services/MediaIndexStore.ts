@@ -15,7 +15,7 @@ export class MediaIndexStore {
   private writes = new Map<string, Promise<MediaIndexRecord>>();
   readonly ready: Promise<void>;
   readonly issues: string[] = [];
-  constructor(dataDirectory: string, private readonly maintenance?: CacheMaintenanceService) {
+  constructor(dataDirectory: string, private readonly maintenance: CacheMaintenanceService) {
     this.directory = path.join(dataDirectory, 'media-index');
     this.ready = this.initialize().catch(error => {
       this.issues.push(`索引目录无法读取，文件已保留，不自动重新扫描：${String(error)}`);
@@ -82,22 +82,40 @@ export class MediaIndexStore {
     const pending = this.writes.get(identity); if (pending) return pending;
     const task = (async () => {
       const record: MediaIndexRecord = { version: 1, id: randomUUID(), identity, source: path.resolve(file), kind, info, usable: !(data as { discontinuity?: string }).discontinuity };
-      const temporary = externalTemporaryDirectory(path.dirname(this.directory));
-      const maintenance = this.maintenance ?? new CacheMaintenanceService(path.join(temporary, '.index-maintenance'));
-      const root = path.join(temporary, 'index-staging', 'managed'); await maintenance.registerRoot(root);
-      const directory = await maintenance.create(root, 'task', '');
+      const dataDirectory = await fs.promises.realpath(path.dirname(this.directory));
+      const { dev, ino } = await fs.promises.stat(dataDirectory, { bigint: true });
+      const indexVolume = (await fs.promises.stat(this.directory, { bigint: true })).dev;
+      const external = externalTemporaryDirectory(dataDirectory);
+      await fs.promises.mkdir(external, { recursive: true });
+      const temporary = (await fs.promises.stat(external, { bigint: true })).dev === indexVolume
+        ? await fs.promises.realpath(external)
+        : path.join(await fs.promises.realpath(this.directory), 'videoCutTool_tmp');
+      const staging = path.join(temporary, `data-${dev}-${ino}`);
+      const maintenance = this.maintenance;
+      const root = path.join(staging, 'index-staging', 'managed');
+      const releaseRoot = await maintenance.acquireOutputRoot(root);
+      let directory: string | undefined;
       try {
-        const write = async (name: string, value: unknown) => { const file = path.join(directory, name); await maintenance.allowTaskFile(directory, file); const h = await fs.promises.open(file, 'wx'); try { await h.writeFile(JSON.stringify(value)); await h.sync(); } finally { await h.close(); } };
+        const taskDirectory = await maintenance.create(root, 'task', '');
+        directory = taskDirectory;
+        const write = async (name: string, value: unknown) => { const file = path.join(taskDirectory, name); await maintenance.allowTaskFile(taskDirectory, file); const h = await fs.promises.open(file, 'wx'); try { await h.writeFile(JSON.stringify(value)); await h.sync(); } finally { await h.close(); } };
         await write('data.json', data);
         if (await fileIdentityAsync(file) !== identity) throw new Error('原片变化，索引未发布');
         await write('record.json', record);
         // 同盘目录重命名同时发布数据与完成记录；发布前的半成品留在登记任务目录。
-        await fs.promises.rename(directory, path.join(this.directory, record.id));
+        await fs.promises.rename(taskDirectory, path.join(this.directory, record.id));
         this.entries.set(identity, record);
         return record;
       } finally {
-        await maintenance.abandon(directory); maintenance.release(directory); await maintenance.sweep();
-        if (!this.maintenance) await maintenance.close();
+        try {
+          if (directory) {
+            await maintenance.abandon(directory);
+            maintenance.release(directory);
+            await maintenance.sweep();
+          }
+        } finally {
+          await releaseRoot();
+        }
       }
     })().finally(() => this.writes.delete(identity));
     this.writes.set(identity, task); return task;

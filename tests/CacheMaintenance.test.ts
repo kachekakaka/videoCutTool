@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CacheMaintenanceService, CachePolicy, externalTemporaryDirectory, registerMediaSpawn } from '../src/main/services/CacheMaintenanceService';
 import { PreviewCache } from '../src/main/services/PreviewCache';
 import { runMediaTool } from '../src/main/services/MediaTools';
+import { caseDirectory } from './caseDirectory';
 
 const base = path.resolve('../videoCutTool_tmp/cache-maintenance-qa/unit');
 let clock: number, directory: string, root: string, manager: CacheMaintenanceService;
@@ -18,7 +19,7 @@ async function cache(bytes: number, cacheId = String(Math.random())) {
   await fs.promises.writeFile(file, Buffer.alloc(bytes, 3)); await manager.ready(file); return file;
 }
 beforeEach(async () => {
-  clock = 10000; await fs.promises.mkdir(base, { recursive: true }); directory = await fs.promises.mkdtemp(path.join(base, 'case-'));
+  clock = 10000; directory = await caseDirectory(base, 'case-');
   root = path.join(directory, 'playback_cache/managed'); manager = make(); await manager.registerRoot(root);
 });
 afterEach(async () => { for (const item of managers.splice(0)) await item.close(); vi.restoreAllMocks(); });
@@ -93,7 +94,7 @@ describe('缓存回收的使用保护与所有权边界', () => {
     const file=await cache(200);manager.release(file);await manager.sweep();await fs.promises.writeFile(path.join(root,'cache_old.mp4'),'未知');await manager.close();
     clock+=2000;manager=make();await manager.discover();await manager.sweep();expect(fs.existsSync(file)).toBe(false);expect(fs.existsSync(path.join(root,'cache_old.mp4'))).toBe(true);
   });
-  it('重启后完整索引不因闲置或软目标被删除，验收附件保留', async () => {
+  it('缓存回收保留登记为索引的资产和验收附件', async () => {
     const indexes=path.join(directory,'stream_indexes','managed');await manager.registerRoot(indexes);
     const file=await manager.create(indexes,'index','.json','stream-test');await fs.promises.writeFile(file,'索引');await manager.ready(file);
     const attachment=path.join(indexes,'evidence','capture.json');await fs.promises.mkdir(path.dirname(attachment));await fs.promises.writeFile(attachment,'验收附件');

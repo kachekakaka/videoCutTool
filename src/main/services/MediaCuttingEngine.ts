@@ -25,7 +25,16 @@ type PlanExecutionData = Readonly<{
   source: Readonly<{ identity: string; info?: ProbedFile }>;
   compressionOnly: boolean;
 }>;
-type Job = { record: PlanRecord; prober: KeyframeProber; prepared?: PreparedSource };
+type Job = { record: PlanRecord; prober: KeyframeProber; prepared?: PreparedSource; awaitingQueueSave?: boolean };
+type ActiveRun = {
+  id: symbol;
+  job: Job;
+  controller: AbortController;
+  done: Promise<void>;
+  taskDir?: string;
+  final?: PlanRecord;
+  cancellation?: Promise<ExecutionCancelResult>;
+};
 export type PlanStatusListener = (event: { planId: string; status: ExecutionStatus; outputPath?: string; error?: string; record?: PlanRecord }) => void;
 
 export class MediaCuttingEngine {
@@ -36,21 +45,36 @@ export class MediaCuttingEngine {
   private submitting = new Map<string, Promise<{ queued: boolean; active: boolean }>>();
   private submissionChain: Promise<unknown> = Promise.resolve();
   private running = false;
-  private active: Job | null = null;
-  private controller: AbortController | null = null;
+  private active: ActiveRun | null = null;
   private savePlanFn?: (record: PlanRecord) => Promise<PlanRecord | void> | PlanRecord | void;
   private onStatusChange?: PlanStatusListener;
   private onStateChange?: (state: EngineState) => void;
   private storageError: string | null = null;
   private pendingFinal: PlanRecord | null = null;
-  private results = new Map<string, PlanRecord>();
-  private publishedResults = new Map<string, string[]>();
-  private observers = new Set<() => void>();
-  subscribeExecution(listener: () => void) { this.observers.add(listener); return () => { this.observers.delete(listener); }; }
+  private readPlan?: (id: string) => PlanRecord | undefined;
+  private readers = new Map<string, { listeners: Set<() => void>; record?: PlanRecord; cancelled?: boolean }>();
+  setPlanReader(reader: (id: string) => PlanRecord | undefined) { this.readPlan = reader; }
+  forgetExecution(id: string) { this.readers.delete(id); }
+  subscribeExecution(id: string, listener: () => void) {
+    const readers = this.readers.get(id) ?? { listeners: new Set<() => void>() };
+    this.readers.set(id, readers);
+    readers.listeners.add(listener);
+    return () => {
+      readers.listeners.delete(listener);
+      if (this.readers.get(id) === readers && !readers.listeners.size) this.readers.delete(id);
+    };
+  }
   getExecutionSnapshot(id: string) {
     const pending = this.pendingFinal?.id === id ? this.pendingFinal : this.pendingCancelReady?.id === id ? this.pendingCancelReady : null;
-    const record = pending || this.results.get(id) || this.accepted.get(id)?.record;
-    return structuredClone({ record, pendingFinal: pending, storageError: this.storageError, completedPersisted: this.results.get(id)?.status === 'completed', outputPaths: this.publishedResults.get(id) || record?.outputPaths || [], progress: this.progress?.planId === id ? this.progress : null });
+    const readers = this.readers.get(id);
+    const record = pending ?? this.accepted.get(id)?.record ?? readers?.record ?? this.readPlan?.(id);
+    const deciding = this.getActivePlanId() === id ? this.active?.final : undefined;
+    return structuredClone({
+      record, pendingFinal: pending, storageError: this.storageError,
+      completedPersisted: !pending && record?.status === 'completed', cancelled: readers?.cancelled === true,
+      outputPaths: deciding?.outputPaths ?? record?.outputPaths ?? (record?.status === 'completed' && record.outputPath ? [record.outputPath] : []),
+      progress: this.progress?.planId === id ? this.progress : null,
+    });
   }
   /** CLI 存储故障只停止本轮工作，不清空待保存结果，也不自动重试。 */
   async stopAfterStorageFailure() { await this.shutdown(); }
@@ -60,14 +84,12 @@ export class MediaCuttingEngine {
   private encoderJobs = new Map<string, { promise: Promise<Encoder>; controller: AbortController; consumers: Set<symbol> }>();
   private drainPromise: Promise<void> = Promise.resolve();
   private progress: ExecutionProgress | null = null;
-  private progressRun: symbol | null = null;
-  private currentRunId: symbol | null = null;
-  private activeRunPromise: Promise<void> | null = null;
-  private cancelledActiveId: string | null = null;
-  private activeTaskDir: string | null = null;
   private queuePaused = false;
   private priorityPlanId: string | null = null;
-  private drainingBarrier: Promise<void> | null = null;
+  private restoredPriorityHeld = false;
+  private drainingBarrier: Promise<ExecutionCancelAllResult> | null = null;
+  private queueEdits: Promise<unknown> = Promise.resolve();
+  private pendingQueueState = false;
   private pendingReadyCompensations = new Map<string, PlanRecord>();
   private pendingCancelReady: PlanRecord | null = null;
   private pendingCleanupFailed = new Map<string, PlanRecord>();
@@ -90,9 +112,12 @@ export class MediaCuttingEngine {
   setStatusListener(listener: PlanStatusListener) { this.onStatusChange = listener; }
   setStateListener(listener: (state: EngineState) => void) { this.onStateChange = listener; }
   setPlanSaver(saver: (record: PlanRecord) => Promise<PlanRecord | void> | PlanRecord | void) { this.savePlanFn = saver; }
-  getActivePlanId() { return this.active?.record.id || null; }
+  getActivePlanId() { return this.active?.job.record.id || null; }
   getQueueLength() { return this.queue.length; }
-  isAccepted(id: string) { return this.accepted.has(id) || this.submitting.has(id); }
+  isAccepted(id: string) {
+    return this.getActivePlanId() === id || this.accepted.has(id) || this.submitting.has(id)
+      || this.pendingCancelReady?.id === id || this.pendingReadyCompensations.has(id) || this.pendingCleanupFailed.has(id);
+  }
   getState(): EngineState {
     return {
       activePlanId: this.getActivePlanId(),
@@ -100,6 +125,7 @@ export class MediaCuttingEngine {
       queuePaused: this.queuePaused,
       priorityPlanId: this.priorityPlanId,
       storageError: this.storageError,
+      pendingResultMessage: this.pendingFinal ? this.protectedResult(this.pendingFinal, true).message : undefined,
       progress: this.progress ? { ...this.progress } : null,
     };
   }
@@ -110,6 +136,7 @@ export class MediaCuttingEngine {
     this.saveQueueStateFn = saver;
   }
   private notifyQueueState() {
+    if (this.pendingQueueState) return;
     this.onQueueStateChange?.({
       queuePaused: this.queuePaused,
       priorityPlanId: this.priorityPlanId,
@@ -129,6 +156,7 @@ export class MediaCuttingEngine {
   initQueueState(paused: boolean, priorityId: string | null, orderedQueuedIds?: string[]) {
     this.queuePaused = paused;
     this.priorityPlanId = priorityId;
+    this.restoredPriorityHeld = paused && priorityId !== null;
     if (orderedQueuedIds?.length) {
       const orderMap = new Map(orderedQueuedIds.map((id, index) => [id, index]));
       this.queue.sort((a, b) => {
@@ -138,9 +166,15 @@ export class MediaCuttingEngine {
       });
     }
     this.stateChanged();
-    this.notifyQueueState();
   }
-  async pauseQueue(): Promise<void> {
+  private editQueue<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.queueEdits.then(operation);
+    this.queueEdits = result.catch(() => {});
+    return result;
+  }
+  pauseQueue(): Promise<void> { return this.editQueue(() => this.setPaused()); }
+  private async setPaused(): Promise<void> {
+    if (this.drainingBarrier) throw new Error('当前正在执行全部停止');
     if (this.storageError) throw new Error('方案保存尚未恢复，请在方案中心重试保存后再操作');
     if (this.queuePaused) return;
     this.queuePaused = true;
@@ -155,19 +189,25 @@ export class MediaCuttingEngine {
     this.stateChanged();
     this.notifyQueueState();
   }
-  async resumeQueue(): Promise<void> {
+  resumeQueue(): Promise<void> { return this.editQueue(() => this.setResumed()); }
+  private async setResumed(): Promise<void> {
+    if (this.drainingBarrier) throw new Error('当前正在执行全部停止');
     if (this.storageError) throw new Error('方案保存尚未恢复，请在方案中心重试保存后再操作');
     if (!this.queuePaused) return;
     const prevPaused = this.queuePaused;
     const prevPriority = this.priorityPlanId;
-    const prevQueue = [...this.queue];
+    const prevPriorityHeld = this.restoredPriorityHeld;
+    let priorIndex = -1;
+    let prioritized: Job | undefined;
 
     this.queuePaused = false;
+    this.restoredPriorityHeld = false;
     if (this.priorityPlanId) {
       const idx = this.queue.findIndex(j => j.record.id === this.priorityPlanId);
       if (idx > 0) {
-        const [priorityJob] = this.queue.splice(idx, 1);
-        this.queue.unshift(priorityJob);
+        priorIndex = idx;
+        [prioritized] = this.queue.splice(idx, 1);
+        this.queue.unshift(prioritized);
       }
       this.priorityPlanId = null;
     }
@@ -176,8 +216,12 @@ export class MediaCuttingEngine {
       await this.persistQueueState();
     } catch (error) {
       this.queuePaused = prevPaused;
-      this.priorityPlanId = prevPriority;
-      this.queue = prevQueue;
+      this.priorityPlanId = this.queue.some(job => job.record.id === prevPriority) ? prevPriority : null;
+      this.restoredPriorityHeld = prevPriorityHeld;
+      if (prioritized && this.queue[0] === prioritized) {
+        this.queue.shift();
+        this.queue.splice(priorIndex, 0, prioritized);
+      }
       this.stateChanged();
       this.notifyQueueState();
       throw error;
@@ -188,7 +232,10 @@ export class MediaCuttingEngine {
     this.startDrain();
   }
   isQueuePaused(): boolean { return this.queuePaused; }
-  async setPriorityPlan(planId: string): Promise<{ success: boolean; message?: string }> {
+  setPriorityPlan(planId: string): Promise<{ success: boolean; message?: string }> {
+    return this.editQueue(() => this.prioritize(planId));
+  }
+  private async prioritize(planId: string): Promise<{ success: boolean; message?: string }> {
     if (this.storageError) {
       return { success: false, message: '方案保存尚未恢复，请在方案中心重试保存后再操作' };
     }
@@ -201,6 +248,8 @@ export class MediaCuttingEngine {
     const exists = this.queue.some(j => j.record.id === planId);
     if (!exists) return { success: false, message: '该方案未在排队列表中' };
     if (this.priorityPlanId === planId) {
+      this.restoredPriorityHeld = false;
+      this.startDrain();
       return { success: true, message: '已是当前优先任务' };
     }
 
@@ -215,6 +264,7 @@ export class MediaCuttingEngine {
       return { success: false, message: `调度状态持久化失败: ${error instanceof Error ? error.message : String(error)}` };
     }
 
+    this.restoredPriorityHeld = false;
     this.stateChanged();
     this.notifyQueueState();
     if (!this.running && !this.active) {
@@ -223,25 +273,42 @@ export class MediaCuttingEngine {
     return { success: true };
   }
   getPriorityPlanId(): string | null { return this.priorityPlanId; }
-  getCurrentRunId(): symbol | null { return this.currentRunId; }
-  private clearProgress() { this.progressRun = null; this.progress = null; }
-  private stateChanged() { this.onStateChange?.(this.getState()); for (const listener of this.observers) listener(); }
+  startRestoredQueue() {
+    if (!this.queuePaused && this.queue.length) this.startDrain();
+  }
+  getCurrentRunId(): symbol | null { return this.active?.id ?? null; }
+  private clearProgress() { this.progress = null; }
+  private stateChanged() {
+    this.onStateChange?.(this.getState());
+    for (const { listeners } of this.readers.values()) for (const listener of listeners) listener();
+  }
   private async persist(record: PlanRecord) { await this.savePlanFn?.(record); }
-  private notify(record: PlanRecord) { this.results.set(record.id, structuredClone(record)); this.onStatusChange?.({ planId: record.id, status: record.status, record: structuredClone(record), outputPath: record.outputPath || undefined, error: record.error }); for (const listener of this.observers) listener(); }
+  private notify(record: PlanRecord, cancelled = false) {
+    const readers = this.readers.get(record.id);
+    if (readers) {
+      readers.record = record;
+      readers.cancelled = cancelled;
+    }
+    this.onStatusChange?.({ planId: record.id, status: record.status, record: structuredClone(record), outputPath: record.outputPath || undefined, error: record.error });
+    for (const listener of readers?.listeners ?? []) listener();
+  }
   submitPlan(record: PlanRecord, prober: KeyframeProber): Promise<{ queued: boolean; active: boolean }> {
+    if (this.drainingBarrier) return Promise.reject(new Error('当前正在执行全部停止，未接受新任务'));
     const pending = this.submitting.get(record.id); if (pending) return pending;
     if (this.accepted.has(record.id)) return Promise.resolve({ queued: this.getActivePlanId() !== record.id, active: this.getActivePlanId() === record.id });
     const task = this.submissionChain.then(async () => {
       if (this.closing) throw new Error('应用正在退出，未接受新任务');
-      if (this.drainingBarrier) throw new Error('当前正在执行全部停止，未接受新任务');
       if (this.storageError) throw new Error('方案保存尚未恢复，请在方案中心重试保存后再提交');
       const snapshot = structuredClone(record); snapshot.status = 'queued'; delete snapshot.error;
+      delete snapshot.outputPaths;
+      delete snapshot.resolvedEncoder;
+      snapshot.completedAt = null;
+      snapshot.outputPath = snapshot.compressionOnly ? null : '';
       if (snapshot.compressionOnly) {
-        snapshot.totalDurationMs = null; snapshot.keptDurationMs = null; snapshot.outputPath = null;
-        delete snapshot.outputPaths; delete snapshot.resolvedEncoder; snapshot.completedAt = null;
+        snapshot.totalDurationMs = null; snapshot.keptDurationMs = null;
       }
       await this.persist(snapshot);
-      const job = { record: snapshot, prober };
+      const job: Job = { record: snapshot, prober, awaitingQueueSave: true };
       this.accepted.set(record.id, job); this.queue.push(job); this.notify(snapshot); this.stateChanged(); this.notifyQueueState();
       try {
         await this.persistQueueState();
@@ -264,6 +331,7 @@ export class MediaCuttingEngine {
         this.notifyQueueState();
         throw new Error(`任务提交失败，队列快照持久化未完成：${queueErr instanceof Error ? queueErr.message : String(queueErr)}`);
       }
+      job.awaitingQueueSave = false;
       this.startDrain();
       return { queued: this.getActivePlanId() !== record.id, active: this.getActivePlanId() === record.id };
     });
@@ -281,7 +349,10 @@ export class MediaCuttingEngine {
   }
   /** 删除与派发在同一事件循环同步检查、移出；调用方随后持久化删除。 */
   async removeQueued(id: string): Promise<Job | undefined> {
-    if (this.active?.record.id === id || this.pendingFinal?.id === id || this.submitting.has(id)) throw new Error('方案正在处理或保存，完成后可删除');
+    if (this.drainingBarrier || this.getActivePlanId() === id || this.hasPendingFinal(id) || this.pendingCancelReady?.id === id
+      || this.pendingReadyCompensations.has(id) || this.pendingCleanupFailed.has(id) || this.submitting.has(id)) {
+      throw new Error('方案正在处理或保存，完成后可删除');
+    }
     const index = this.queue.findIndex(job => job.record.id === id);
     if (index < 0) return undefined;
     const [job] = this.queue.splice(index, 1);
@@ -311,7 +382,11 @@ export class MediaCuttingEngine {
     this.startDrain();
   }
   async cancelQueuedPlan(id: string): Promise<ExecutionCancelResult> {
-    if (this.active?.record.id === id) return { success: false, message: '方案正在处理中，请使用停止导出' };
+    return this.editQueue(() => this.removeAndReset(id));
+  }
+  private async removeAndReset(id: string): Promise<ExecutionCancelResult> {
+    if (this.drainingBarrier) return { success: false, message: '当前正在执行全部停止' };
+    if (this.getActivePlanId() === id) return { success: false, message: '方案正在处理中，请使用停止导出' };
     const index = this.queue.findIndex(job => job.record.id === id);
     if (index < 0) return { success: false, message: '方案未在排队列表中' };
     const [job] = this.queue.splice(index, 1);
@@ -349,385 +424,333 @@ export class MediaCuttingEngine {
         message: `移出队列失败，调度状态持久化未完成已恢复队列：${err instanceof Error ? err.message : String(err)}`,
       };
     }
-    this.notify(readyRecord);
+    this.notify(readyRecord, true);
     this.stateChanged();
     this.notifyQueueState();
-    return { success: true };
+    return { success: true, outcome: 'cancelled' };
   }
-  async cancelActivePlan(id: string): Promise<ExecutionCancelResult> {
-    if (!this.active || this.active.record.id !== id) {
-      if (this.pendingFinal?.id === id) {
-        return { success: false, message: '方案成片已生成，正在等待写入，不能取消；请重试保存' };
-      }
-      return { success: false, message: '方案当前未在执行' };
+cancelActivePlan(id: string): Promise<ExecutionCancelResult> {
+    const run = this.active;
+    if (run?.job.record.id !== id) {
+      const pending = this.pendingFinal;
+      return Promise.resolve(pending?.id === id
+        ? this.protectedResult(pending, true)
+        : { success: false, message: '方案当前未在执行' });
     }
-    const job = this.active;
-    this.cancelledActiveId = id;
-
-    // 1 & 2: 发送中止信号
-    this.controller?.abort();
-
-    // 3 & 4: 等待与 runId 对应的完整生命周期退出（确保子进程退出与异步调用落地）
-    if (this.activeRunPromise) {
-      await this.activeRunPromise.catch(() => {});
+    if (!run.cancellation) {
+      run.cancellation = this.finishCancellation(run);
+      if (!run.final) run.controller.abort();
     }
+    return run.cancellation;
+  }
+  hasPendingFinal(id: string) { return this.pendingFinal?.id === id; }
 
-    // 等待完整执行生命周期结束后，读取最终登记的任务目录
-    const targetTaskDir = this.activeTaskDir;
+  private protectedResult(record: PlanRecord, pending: boolean): ExecutionCancelResult {
+    const outputPaths = record.outputPaths ?? (record.outputPath ? [record.outputPath] : []);
+    const result = record.status === 'completed' ? '方案已完成' : `导出失败：${record.error || '任务执行失败'}`;
+    const extraPaths = outputPaths.filter(file => !result.includes(file));
+    const files = extraPaths.length ? `，已保留成品：${extraPaths.join('、')}` : '';
+    return {
+      success: !pending && record.status === 'completed',
+      outcome: pending ? 'pending-final' : record.status === 'completed' ? 'completed' : 'failed',
+      error: record.status === 'failed' ? record.error : undefined,
+      message: `${result}${files}${pending ? '。结果已保留，请重试保存' : ''}`,
+      outputPaths,
+    };
+  }
 
-    // 5 & 6: 确保临时目录物理清理并核验 ENOENT
-    let cleanupSuccess = true;
-    if (targetTaskDir) {
-      try {
-        await this.maintenance.releaseAsync(targetTaskDir);
-      } catch (err) {
-        cleanupSuccess = false;
-        console.warn(`临时资产目录释放失败：${targetTaskDir}`, err);
-      }
-      if (cleanupSuccess) {
-        const deleted = await this.maintenance.abandonAndSweep(targetTaskDir).catch(() => false);
-        if (!deleted) {
-          cleanupSuccess = false;
-          console.warn(`临时资产目录物理清除失败或未完成：${targetTaskDir}`);
-        }
-      }
-    }
-
-    // 临时资产物理清理失败时，不得返回停止成功，不得重置为 ready，保留资产登记与错误
-    if (!cleanupSuccess) {
-      const failRecord: PlanRecord = {
-        ...job.record,
-        status: 'failed',
-        error: '停止后临时文件清理未完成，请重试',
-      };
-      this.accepted.delete(id);
-      this.clearProgress();
-
-      this.active = null;
-      this.controller = null;
-      this.currentRunId = null;
-      this.activeTaskDir = null;
-      this.cancelledActiveId = null;
-
-      try {
-        await this.persist(failRecord);
-        this.notify(failRecord);
-      } catch (persistErr) {
-        this.pendingCleanupFailed.set(id, failRecord);
-        const diag = `方案 ${id} 临时资产清理未完成，且方案状态持久化为 failed 失败：${persistErr instanceof Error ? persistErr.message : String(persistErr)}`;
-        this.blockStorage(new Error(diag));
-        this.stateChanged();
-        this.notifyQueueState();
-        return {
-          success: false,
-          message: `临时资产目录物理清理失败且方案状态保存失败，引擎已进入存储保护：${diag}`,
-        };
-      }
-
-      this.stateChanged();
-      this.notifyQueueState();
-
-      return {
-        success: false,
-        message: '临时资产目录物理清理失败或未完成，已保留资产登记，请重试',
-      };
-    }
-
-    // 7: 物理清理成功后，执行上下文已彻底终结，必须先释放 active 执行上下文，防止状态泄露
-    const readyRecord: PlanRecord = { ...job.record, status: 'ready', error: undefined };
-    this.accepted.delete(id);
-    this.clearProgress();
-
+  private clearRun(run: ActiveRun) {
+    if (this.active !== run) return;
     this.active = null;
-    this.controller = null;
-    this.currentRunId = null;
-    this.activeTaskDir = null;
-    this.cancelledActiveId = null;
+    this.clearProgress();
+  }
 
-    try {
-      await this.persist(readyRecord);
-      this.notify(readyRecord);
-    } catch (persistErr) {
-      this.pendingCancelReady = readyRecord;
-      this.blockStorage(new Error(`方案 ${id} 停止成功且临时文件已清理，但状态持久化为 ready 失败：${persistErr instanceof Error ? persistErr.message : String(persistErr)}`));
-      this.stateChanged();
-      this.notifyQueueState();
-      return {
-        success: false,
-        message: `任务已停止且临时资产已清理，但方案状态保存为 ready 失败，引擎已进入存储保护：${persistErr instanceof Error ? persistErr.message : String(persistErr)}`,
-      };
-    }
-
-    // 8: 条件派发与收尾
-    this.stateChanged();
-    this.notifyQueueState();
-
-    if (!this.closing && !this.storageError && !this.drainingBarrier) {
-      if (!this.queuePaused || this.priorityPlanId) {
-        this.startDrain();
+  private async finishCancellation(run: ActiveRun): Promise<ExecutionCancelResult> {
+    await run.done;
+    if (run.final) return this.protectedResult(run.final, this.pendingFinal === run.final);
+    const { job, taskDir } = run;
+    const id = job.record.id;
+    let cleanupSuccess = true;
+    if (taskDir) {
+      try {
+        await this.maintenance.releaseAsync(taskDir);
+        cleanupSuccess = await this.maintenance.abandonAndSweep(taskDir);
+      } catch (error) {
+        cleanupSuccess = false;
+        console.warn(`临时资产目录清理失败：${taskDir}`, error);
       }
     }
-    return { success: true, ...(readyRecord.outputPaths?.length ? { message: `任务已停止，已保留完整成品：${readyRecord.outputPaths.join('、')}` } : {}) };
+
+    const message = '临时资产目录物理清理失败或未完成，已保留资产登记，请重试';
+    const record: PlanRecord = cleanupSuccess
+      ? { ...job.record, status: 'ready', error: undefined }
+      : { ...job.record, status: 'failed', error: '停止后临时文件清理未完成，请重试' };
+    try {
+      await this.persist(record);
+      this.accepted.delete(id);
+      this.notify(record, cleanupSuccess);
+    } catch (error) {
+      this.accepted.delete(id);
+      if (cleanupSuccess) this.pendingCancelReady = record;
+      else this.pendingCleanupFailed.set(id, record);
+      const reason = cleanupSuccess ? '已停止，但方案状态保存为 ready 失败' : '临时资产目录物理清理失败且方案状态保存失败';
+      this.blockStorage(new Error(`方案 ${id} ${reason}：${String(error)}`));
+      return { success: false, message: `${reason}，请重试保存` };
+    } finally {
+      this.clearRun(run);
+      this.stateChanged();
+      if (cleanupSuccess) this.startDrain();
+    }
+
+    if (!cleanupSuccess) return { success: false, message };
+    const outputPaths = record.outputPaths ?? [];
+    return {
+      success: true,
+      outcome: 'cancelled',
+      outputPaths,
+      message: outputPaths.length ? `任务已停止，已保留完整成品：${outputPaths.join('、')}` : undefined,
+    };
   }
-  async cancelAll(): Promise<ExecutionCancelAllResult> {
-    let releaseBarrier!: () => void;
-    this.drainingBarrier = new Promise(resolve => { releaseBarrier = resolve; });
+
+  cancelAll(): Promise<ExecutionCancelAllResult> {
+    if (this.drainingBarrier) return this.drainingBarrier;
+    const activeId = this.getActivePlanId();
+    const submitting = this.submissionChain;
+    const queueEdits = this.queueEdits;
+    const existingRetry = this.retryTask;
+    const finalBeforeRetry = this.pendingFinal;
+    const stopping = Promise.resolve().then(async () => {
+      await submitting;
+      await queueEdits;
+      await existingRetry?.catch(() => {});
+      return this.finishCancelAll(activeId, cancellation, finalBeforeRetry);
+    }).finally(() => {
+      this.drainingBarrier = null;
+      this.stateChanged();
+    });
+    this.drainingBarrier = stopping;
+    const cancellation = activeId ? this.cancelActivePlan(activeId) : undefined;
+    return stopping;
+  }
+
+  private async finishCancelAll(activeId: string | null, cancellation: Promise<ExecutionCancelResult> | undefined, finalBeforeRetry: PlanRecord | null): Promise<ExecutionCancelAllResult> {
+    const active = await cancellation;
+    const pendingFinal = this.pendingFinal;
+    const final = pendingFinal ?? finalBeforeRetry;
     let activeCancelled = false;
-    let pendingFinalPreserved = false;
+    const pendingFinalPreserved = pendingFinal !== null;
     let dequeuedCount = 0;
     const failedPlanIds: string[] = [];
     const errors: string[] = [];
+    const messages: string[] = [];
+    const exportFailures: NonNullable<ExecutionCancelAllResult['exportFailures']> = [];
+    if (final && final.id !== activeId) {
+      const result = this.protectedResult(final, final === pendingFinal);
+      messages.push(result.message!);
+      if (result.error) exportFailures.push({ planId: final.id, error: result.error, outputPaths: result.outputPaths ?? [] });
+    }
+    if (activeId && active) {
+      const result = active.outcome === 'pending-final' && final?.id === activeId
+        ? this.protectedResult(final, final === pendingFinal)
+        : active;
+      activeCancelled = result.outcome === 'cancelled';
+      if (result.error) {
+        exportFailures.push({ planId: activeId, error: result.error, outputPaths: result.outputPaths ?? [] });
+      }
+      if (result.outcome) {
+        if (result.message) messages.push(result.message);
+      } else if (!result.success) {
+        failedPlanIds.push(activeId);
+        if (result.message) errors.push(`${activeId}: ${result.message}`);
+      }
+    }
+
+    const queuedJobs = this.queue;
+    this.queue = [];
+    const prevPriority = this.priorityPlanId;
+    this.priorityPlanId = null;
+    for (const job of queuedJobs) {
+      const readyRecord: PlanRecord = { ...job.record, status: 'ready', error: undefined };
+      try {
+        await this.persist(readyRecord);
+        this.accepted.delete(job.record.id);
+        this.notify(readyRecord, true);
+        dequeuedCount++;
+      } catch (error) {
+        this.queue.push(job);
+        failedPlanIds.push(job.record.id);
+        errors.push(`${job.record.title || job.record.id}: ${String(error)}`);
+      }
+    }
+    if (prevPriority && this.queue.some(job => job.record.id === prevPriority)) this.priorityPlanId = prevPriority;
 
     try {
-      // 1. 独立检查 pendingFinal 与待重试保存状态，不依赖 active 是否存在
-      if (this.pendingFinal || this.pendingCancelReady || this.pendingReadyCompensations.size > 0 || this.pendingCleanupFailed.size > 0) {
-        pendingFinalPreserved = true;
-      }
-
-      // 2. 检查活动任务
-      if (this.active) {
-        if (this.pendingFinal && this.pendingFinal.id === this.active.record.id) {
-          pendingFinalPreserved = true;
-        } else {
-          const activeId = this.active.record.id;
-          const cancelRes = await this.cancelActivePlan(activeId);
-          if (cancelRes.success) {
-            activeCancelled = true;
-          } else {
-            failedPlanIds.push(activeId);
-            if (cancelRes.message) errors.push(`${activeId}: ${cancelRes.message}`);
-          }
-        }
-      }
-
-      // 3. 处理排队任务与优先任务，逐项持久化，不吞噬错误
-      const queuedJobs = [...this.queue];
-      this.queue = [];
-      const prevPriority = this.priorityPlanId;
-      this.priorityPlanId = null;
-
-      for (const job of queuedJobs) {
-        const readyRecord: PlanRecord = { ...job.record, status: 'ready', error: undefined };
-        try {
-          await this.persist(readyRecord);
-          this.accepted.delete(job.record.id);
-          this.notify(readyRecord);
-          dequeuedCount++;
-        } catch (err: any) {
-          // 持久化失败：放回内存队列中，保留 accepted，收集错误
-          this.queue.push(job);
-          failedPlanIds.push(job.record.id);
-          const msg = err instanceof Error ? err.message : String(err);
-          errors.push(`${job.record.title || job.record.id}: ${msg}`);
-          console.warn('排队方案重置失败：', err);
-        }
-      }
-
-      // 若优先任务重置失败被放回队列，恢复 priorityPlanId 指针
-      if (prevPriority && this.queue.some(j => j.record.id === prevPriority)) {
-        this.priorityPlanId = prevPriority;
-      }
-
-      try {
-        await this.persistQueueState();
-      } catch (err: any) {
-        failedPlanIds.push('queue_state');
-        const msg = err instanceof Error ? err.message : String(err);
-        errors.push(`队列快照写入失败: ${msg}`);
-      }
-
-      this.stateChanged();
-      this.notifyQueueState();
-
-      const success = failedPlanIds.length === 0 && errors.length === 0;
-      let message: string | undefined;
-      if (pendingFinalPreserved) {
-        message = '当前导出任务已生成成片并受保护保留，待保存结果未破坏；其余排队任务已全部清空';
-      }
-      if (!success) {
-        message = `全部停止未完全成功：${errors.join('；')}`;
-      }
-
-      return {
-        success,
-        activeCancelled,
-        pendingFinalPreserved,
-        dequeuedCount,
-        message,
-        failedPlanIds: failedPlanIds.length ? failedPlanIds : undefined,
-        errors: errors.length ? errors : undefined,
-      };
-    } finally {
-      this.drainingBarrier = null;
-      releaseBarrier();
-      this.stateChanged();
+      await this.persistQueueState();
+      this.pendingQueueState = false;
+    } catch (error) {
+      failedPlanIds.push('queue_state');
+      const message = `队列快照写入失败：${String(error)}`;
+      errors.push(message);
+      this.queueStateWriteFailed(message);
     }
+
+    this.stateChanged();
+    const success = failedPlanIds.length === 0;
+    if (!success) messages.push(`全部停止未完全成功：${errors.join('；')}`);
+    if (messages.length) messages.push(`本次停止 ${Number(activeCancelled) + dequeuedCount} 项`);
+    return {
+      success,
+      activeCancelled,
+      pendingFinalPreserved,
+      dequeuedCount,
+      message: messages.length ? messages.join('。') : undefined,
+      failedPlanIds: failedPlanIds.length ? failedPlanIds : undefined,
+      errors: errors.length ? errors : undefined,
+      exportFailures: exportFailures.length ? exportFailures : undefined,
+    };
   }
   private startDrain() {
     if (this.running || this.storageError || this.closing || this.drainingBarrier || this.active) return;
-    if (this.queuePaused && !this.priorityPlanId) return;
+    if (this.nextDispatchIndex() < 0) return;
     this.running = true;
     this.drainPromise = this.drain().finally(() => {
       this.running = false;
       this.stateChanged();
-      if (this.queue.length && !this.storageError && !this.closing && !this.drainingBarrier && (!this.queuePaused || this.priorityPlanId)) {
-        this.startDrain();
-      }
+      this.startDrain();
     });
   }
   private blockStorage(error: unknown) { this.storageError = `方案持久化失败：${error instanceof Error ? error.message : String(error)}。已有完整记录保留，请重试保存。`; this.stateChanged(); }
+queueStateWriteFailed(error: unknown) {
+    this.pendingQueueState = true;
+    this.blockStorage(error);
+  }
+
+  private nextDispatchIndex() {
+    if (this.queuePaused && this.restoredPriorityHeld) return -1;
+    const index = this.queuePaused ? this.queue.findIndex(job => job.record.id === this.priorityPlanId) : 0;
+    const job = this.queue[index];
+    return job && !job.awaitingQueueSave ? index : -1;
+  }
+
   private async drain(): Promise<void> {
-    while (!this.closing && !this.storageError && !this.drainingBarrier) {
-      if (this.active) break;
-      let job: Job | undefined;
-      if (this.queuePaused) {
-        if (this.priorityPlanId) {
-          const idx = this.queue.findIndex(j => j.record.id === this.priorityPlanId);
-          if (idx >= 0) {
-            [job] = this.queue.splice(idx, 1);
-            this.priorityPlanId = null;
-            this.notifyQueueState();
-            try {
-              await this.persistQueueState();
-            } catch (err) {
-              this.queue.splice(idx, 0, job);
-              this.priorityPlanId = job.record.id;
-              this.notifyQueueState();
-              this.blockStorage(err);
-              break;
-            }
-          } else {
-            this.priorityPlanId = null;
-            this.notifyQueueState();
-            try {
-              await this.persistQueueState();
-            } catch (err) {
-              this.blockStorage(err);
-              break;
-            }
-            break;
-          }
-        } else {
-          break;
-        }
-      } else {
-        if (!this.queue.length) break;
-        job = this.queue.shift()!;
+    while (!this.closing && !this.storageError && !this.drainingBarrier && !this.active) {
+      const priority = this.priorityPlanId;
+      const index = this.nextDispatchIndex();
+      if (index < 0) break;
+      const [job] = this.queue.splice(index, 1);
+      if (job.record.id === priority) this.priorityPlanId = null;
+      let finish!: () => void;
+      const run: ActiveRun = {
+        id: Symbol(),
+        job,
+        controller: new AbortController(),
+        done: new Promise<void>(resolve => { finish = resolve; }),
+      };
+      this.active = run;
+      const signal = run.controller.signal;
+      const interrupted = () => this.active !== run || signal.aborted;
+      const restore = (error: unknown) => {
+        this.queue.splice(index, 0, job);
+        if (priority === job.record.id && !this.priorityPlanId) this.priorityPlanId = priority;
+        this.queueStateWriteFailed(error);
+      };
+
+      try {
+        this.stateChanged();
         this.notifyQueueState();
         try {
           await this.persistQueueState();
-        } catch (err) {
-          this.queue.unshift(job);
-          this.notifyQueueState();
-          this.blockStorage(err);
-          break;
-        }
-      }
-      if (!job) break;
-
-      // 同步阶段：在任务成为 active 的瞬间立即绑定 runId 与生命周期 Promise
-      this.active = job;
-      this.controller = new AbortController();
-      const run = Symbol();
-      this.progressRun = run;
-      this.currentRunId = run;
-      let runResolve!: () => void;
-      this.activeRunPromise = new Promise<void>(resolve => { runResolve = resolve; });
-      this.stateChanged();
-
-      try {
-        if (this.controller.signal.aborted || this.cancelledActiveId === job.record.id || this.currentRunId !== run) {
-          return;
-        }
-        const processing = { ...job.record, status: 'processing' as const };
-        try {
+          if (interrupted()) return;
+          const processing = { ...job.record, status: 'processing' as const };
           await this.persist(processing);
+          if (interrupted()) return;
+          job.record = processing;
         } catch (error) {
-          if (this.controller.signal.aborted || this.cancelledActiveId === job.record.id || this.currentRunId !== run) {
-            return;
-          }
-          this.queue.unshift(job);
-          this.active = null;
-          this.controller = null;
-          this.currentRunId = null;
-          this.blockStorage(error);
+          if (!interrupted()) restore(error);
           return;
         }
-        if (this.controller.signal.aborted || this.cancelledActiveId === job.record.id || this.currentRunId !== run) {
-          return;
-        }
-        job.record = processing;
+
+        const processing = job.record;
         this.notify(processing);
         const tracker = new ExecutionProgressTracker(processing.id, value => {
-          if (this.progressRun === run && this.currentRunId === run) {
+          if (this.active === run) {
             this.progress = value;
             this.stateChanged();
           }
         });
         let final: PlanRecord;
         try {
+          if (interrupted()) return;
           if (!processing.compressionOnly && !processing.sourceIdentity) throw new Error('素材对应关系待确认，请回载方案确认后执行');
           if (processing.sourceIdentity && processing.sourceIdentity !== await fileIdentityAsync(processing.sourcePath)) throw new Error('排队期间素材已变化，原方案切点未执行');
-          const execution = this.executionSnapshot(tracker, dir => { this.activeTaskDir = dir; });
+          if (interrupted()) return;
+          const execution = this.executionSnapshot(tracker, dir => { run.taskDir = dir; });
           let plan: MediaRetentionPlan;
           let source: PlanExecutionData['source'];
           if (processing.compressionOnly) {
             const identity = await fileIdentityAsync(processing.sourcePath);
-            const prepared = { identity, info: job.prepared?.identity === identity ? job.prepared.info : await probeFile(processing.sourcePath, execution.ffprobePath, this.controller.signal) };
+            if (interrupted()) return;
+            const prepared = { identity, info: job.prepared?.identity === identity ? job.prepared.info : await probeFile(processing.sourcePath, execution.ffprobePath, signal) };
             if (await fileIdentityAsync(processing.sourcePath) !== identity) throw new Error('检查期间素材发生变化，请重试');
+            if (interrupted()) return;
             processing.totalDurationMs = prepared.info.durationMs; processing.keptDurationMs = prepared.info.durationMs;
             job.prepared = prepared; source = prepared;
             try { await this.persist(processing); }
             catch (error) {
-              if (this.controller.signal.aborted || this.cancelledActiveId === job.record.id || this.currentRunId !== run) {
-                return;
-              }
-              this.queue.unshift(job); this.active = null; this.controller = null; this.clearProgress(); this.blockStorage(error); return;
-            }
-            if (this.controller.signal.aborted || this.cancelledActiveId === job.record.id || this.currentRunId !== run) {
+              if (!interrupted()) restore(error);
               return;
             }
+            if (interrupted()) return;
             this.notify(processing);
             plan = { version: '1.0', title: processing.title, sourcePath: processing.sourcePath,
               outputPath: '', durationMs: prepared.info.durationMs, totalKeptDurationMs: prepared.info.durationMs,
               stripOriginalCover: processing.stripOriginalCover !== false,
               compress: processing.compress, outputs: [{ segmentIds: [], planSegments: [], spatialSegments: [] }], blockers: [] };
           } else {
-            const meta = await job.prober.probe(processing.sourcePath, this.controller.signal);
-            if (this.controller.signal.aborted) throw new Error('上次执行中断，可重试');
+            const meta = await job.prober.probe(processing.sourcePath, signal);
+            if (interrupted()) return;
             if (meta.sourceIdentity !== processing.sourceIdentity) throw new Error('读取期间素材已变化，原方案切点未执行');
             source = { identity: processing.sourceIdentity! };
             const draft = RetentionDraft.fromRecord(processing, meta.durationMs);
             plan = draft.toPlan(meta.keyframes, { outputPath: processing.outputPath || processing.sourcePath, stripOriginalCover: processing.stripOriginalCover !== false, title: processing.title, keyframePoints: meta.keyframePoints });
           }
+          if (interrupted()) return;
           plan.requestedOutputPath = processing.requestedOutputPath;
-          const execTask = execution.executeSnapshot({ plan, source, compressionOnly: processing.compressionOnly === true }, this.controller.signal);
-          const result = await execTask;
+          const result = await execution.executeSnapshot({ plan, source, compressionOnly: processing.compressionOnly === true }, signal);
+          const outputPaths = result.outputPaths ?? (result.success && result.outputPath ? [result.outputPath] : []);
+          const outputPath = outputPaths[0] ?? (processing.compressionOnly ? null : '');
           final = result.success
-            ? { ...processing, status: 'completed', outputPath: result.outputPath, outputPaths: result.outputPaths, resolvedEncoder: result.resolvedEncoder, completedAt: new Date().toISOString(), error: undefined }
-            : { ...processing, status: 'failed', outputPath: result.outputPath, outputPaths: result.outputPaths, error: result.error || '剪辑失败' };
-        } catch (error) { final = { ...processing, status: 'failed', error: error instanceof Error ? error.message : String(error) }; }
+            ? { ...processing, status: 'completed', outputPath, outputPaths, resolvedEncoder: result.resolvedEncoder, completedAt: new Date().toISOString(), error: undefined }
+            : { ...processing, status: 'failed', outputPath, outputPaths, resolvedEncoder: undefined, completedAt: null, error: result.error || '剪辑失败' };
+        } catch (error) {
+          const failed = { status: 'failed' as const, outputPaths: [], completedAt: null, resolvedEncoder: undefined, error: error instanceof Error ? error.message : String(error) };
+          final = processing.compressionOnly ? { ...processing, ...failed, outputPath: null } : { ...processing, ...failed, outputPath: '' };
+        }
 
-        this.publishedResults.set(final.id, [...(final.outputPaths || [])]);
-        // 如果被主动中止或取消，不持久化为 failed，交由 cancelActivePlan 完成收尾
-        if (this.controller?.signal.aborted || this.cancelledActiveId === processing.id || this.currentRunId !== run) {
+        if (interrupted()) {
           if (final.outputPaths?.length) job.record = { ...job.record, outputPath: final.outputPaths[0], outputPaths: final.outputPaths };
-          this.clearProgress();
           return;
         }
 
-        if (final.compressionOnly && !final.outputPath) final.outputPath = null;
+        run.final = final;
         if (final.status === 'completed') tracker.saving(); else tracker.failed();
-        try { await this.persist(final); this.accepted.delete(final.id); this.notify(final); this.clearProgress(); }
-        catch (error) { this.pendingFinal = final; this.blockStorage(error); }
-        finally { this.active = null; this.controller = null; this.currentRunId = null; this.activeTaskDir = null; this.stateChanged(); }
+        try {
+          await this.persist(final);
+          this.accepted.delete(final.id);
+          this.notify(final);
+        } catch (error) {
+          this.pendingFinal = final;
+          this.blockStorage(error);
+        }
       } finally {
-        this.activeRunPromise = null;
-        runResolve();
+        if (!run.cancellation || run.final) this.clearRun(run);
+        finish();
+        this.stateChanged();
       }
     }
   }
   retryPendingWrites(): Promise<void> {
+    if (this.drainingBarrier) return this.drainingBarrier.then(() => this.retryPendingWrites());
     if (this.retryTask) return this.retryTask;
     const pending = this.pendingFinal;
     const pendingCancel = this.pendingCancelReady;
@@ -747,7 +770,7 @@ export class MediaCuttingEngine {
       if (pendingCancel) {
         await this.persist(pendingCancel);
         if (this.pendingCancelReady === pendingCancel) {
-          this.notify(pendingCancel);
+          this.notify(pendingCancel, true);
           this.pendingCancelReady = null;
         }
       }
@@ -761,6 +784,10 @@ export class MediaCuttingEngine {
         this.pendingCleanupFailed.delete(rec.id);
         this.notify(rec);
       }
+      if (this.pendingQueueState) {
+        await this.persistQueueState();
+        this.pendingQueueState = false;
+      }
       this.storageError = null;
       this.stateChanged();
       this.startDrain();
@@ -768,9 +795,10 @@ export class MediaCuttingEngine {
     return this.retryTask;
   }
   async shutdown() {
-    this.closing = true; this.controller?.abort();
+    this.closing = true;
+    if (!this.active?.final) this.active?.controller.abort();
     const probes = [...this.encoderJobs.values()].map(job => { job.controller.abort(); return job.promise.catch(() => {}); });
-    await this.submissionChain; await this.drainPromise; await this.retryTask?.catch(() => {}); await Promise.all(probes);
+    await this.submissionChain; await this.queueEdits; await this.drainPromise; await this.active?.cancellation; await this.drainingBarrier; await this.retryTask?.catch(() => {}); await Promise.all(probes);
     if (this.ownsMaintenance) await this.maintenance.close();
   }
 
@@ -1064,13 +1092,15 @@ class PlanExecution {
             try { await removePublished(published[i].file, published[i].identity); }
             catch (cleanupError) {
               const retained = published.slice(i).map(entry => entry.file);
+              publishedPaths.splice(0, i);
               return { success: false, outputPath: retained[0], outputPaths: retained, error: `同名重试前撤销产物失败，已保留完整成品：${retained.join('、')}；${String(cleanupError)}` };
             }
           }
+          publishedPaths.length = 0;
         }
       }
       throw new Error('输出目录持续出现同名文件，未覆盖已有文件，请重试');
-    } catch (error) { return { success: false, outputPath: plan.outputPath, error: error instanceof Error ? error.message : String(error) }; }
+    } catch (error) { return { success: false, outputPath: publishedPaths[0] || '', outputPaths: publishedPaths, error: error instanceof Error ? error.message : String(error) }; }
     finally {
       const cleanupErrors: string[] = [];
       await indexedInput?.close().catch(error => { cleanupErrors.push(String(error)); console.warn('索引输入关闭失败：', error); });

@@ -53,8 +53,9 @@ const rawHostDir = process.env.VCT_WORKSPACE_DIR || process.env.PORTABLE_EXECUTA
 const hostDir = path.basename(rawHostDir).toLowerCase() === 'app' ? path.dirname(rawHostDir) : rawHostDir;
 
 // 严格遵守绿色便携隔离规范：必须在 requestSingleInstanceLock 之前重定向 userData，彻底杜绝 APPDATA 污染与锁竞争
-const externalUserData = path.resolve(getExternalTmpDir(hostDir), 'electron_userdata');
 try {
+  const { dev, ino } = fs.statSync(hostDir, { bigint: true });
+  const externalUserData = path.resolve(getExternalTmpDir(hostDir), 'electron_userdata', `${dev}-${ino}`);
   if (!fs.existsSync(externalUserData)) {
     fs.mkdirSync(externalUserData, { recursive: true });
   }
@@ -81,6 +82,9 @@ let previewService: CompressionPreviewService;
 let playbackService: PlaybackPreviewService;
 let streamPlayback: StreamPlaybackSessionService;
 let maintenance: CacheMaintenanceService;
+let runtime: ProcessingRuntime | undefined;
+let releaseDataDirectory: (() => Promise<void>) | undefined;
+let maintenanceStartup: Promise<void> | undefined;
 
 let mainWindow: BrowserWindow | null = null;
 const files = new FileAccessRegistry();
@@ -92,6 +96,7 @@ function markCanceled(key: string) { canceledRequests.add(key); if (canceledRequ
 function checkCanceled(key: string) { if (canceledRequests.delete(key)) throw new Error('操作已取消'); }
 let configChanges: Promise<unknown> = Promise.resolve();
 const ipcActive = new Map<string, number>();
+const ipcWrites = new Set<Promise<unknown>>();
 const windowPages = new WeakMap<IpcMainInvokeEvent['sender'], { generation: number; acceptingPreviews: boolean }>();
 function isTrustedPage(value: string) {
   if (!value) return false;
@@ -125,13 +130,20 @@ function handle(channel: string, work: (event: IpcMainInvokeEvent, ...args: any[
     ipcActive.set(channel, count + 1);
     const generation = windowPages.get(event.sender)?.generation ?? 0;
     const page = preview ? previewContext(event, generation) : undefined;
-    try {
+    const task = (async () => {
       page?.check();
       if (preview !== 'control' && /^(media:|compress:|engine:submitDraft)/.test(channel)) await configChanges;
+      if (quitting) throw abortError();
       page?.check();
       if (['media:openStream', 'media:openStreamPreparation', 'media:repairTimeline'].includes(channel) && generation !== (windowPages.get(event.sender)?.generation ?? 0)) throw new Error('播放窗口已失效');
-      return await (page ? work(event, page, ...args) : work(event, ...args));
-    } finally { ipcActive.set(channel, Math.max(0, (ipcActive.get(channel) ?? 1) - 1)); }
+      return page ? work(event, page, ...args) : work(event, ...args);
+    })();
+    if (/^(plan:|engine:|config:save$|compress:savePlan$)/.test(channel)) ipcWrites.add(task);
+    try { return await task; }
+    finally {
+      ipcWrites.delete(task);
+      ipcActive.set(channel, Math.max(0, (ipcActive.get(channel) ?? 1) - 1));
+    }
   });
 }
 function handlePreview(channel: string, work: (event: IpcMainInvokeEvent, page: PreviewContext, ...args: any[]) => any, control = false) {
@@ -527,7 +539,7 @@ handle('dialog:selectDirectory', async (_event, defaultPath?: string) => {
   }
 });
 
-app.whenReady().then(async () => {
+const startup = app.whenReady().then(async () => {
   // 1. 获取物理宿主目录
   const exeDir = hostDir;
 
@@ -552,15 +564,17 @@ app.whenReady().then(async () => {
       return;
     }
 
-    const chosenDir = result.filePaths[0];
-    configService = ConfigService.setupDataDirectory(exeDir, chosenDir);
-  } else {
-    configService = new ConfigService(effectiveDataDir);
+    effectiveDataDir = result.filePaths[0];
   }
+  if (quitting) return;
+  const opened = await ConfigService.openDesktopDirectory(exeDir, effectiveDataDir, !resolution.dataDir);
+  releaseDataDirectory = opened.close;
+  if (quitting) return;
+  configService = opened.config;
 
   const currentConfig = configService.getConfig();
   const tempPreviewDir = path.resolve(getExternalTmpDir(exeDir), 'preview_cache');
-  const runtime = new ProcessingRuntime({ config: configService, registryDirectory: path.join(getExternalTmpDir(exeDir), '.cache-maintenance'), startupPolicy: 'restore' });
+  runtime = new ProcessingRuntime({ config: configService, registryDirectory: path.join(getExternalTmpDir(exeDir), '.cache-maintenance'), startupPolicy: 'restore' });
   maintenance = runtime.maintenance;
   maintenance.protect(configService.getConfigPath(), path.join(configService.getDataDirectory(), 'plans'), path.join(exeDir, 'workspace.json'));
   const mediaIndexes = runtime.indexes;
@@ -576,6 +590,7 @@ app.whenReady().then(async () => {
   planManager.setChangeListener(change => { if (change.record) rememberPlanOutputs([change.record]); mainWindow?.webContents.send('plan:changed', change); });
   cuttingEngine.setStateListener(state => mainWindow?.webContents.send('engine:stateChanged', state));
   await planManager.ready;
+  if (quitting) return;
 
   // 绑定引擎状态变动至渲染层窗口广播
   cuttingEngine.setStatusListener((event) => {
@@ -669,7 +684,11 @@ app.whenReady().then(async () => {
   });
 
   createWindow();
-  void maintenance.discover().then(async () => { rememberPlanOutputs(await planManager.listPlans()); maintenance.start(); }).catch(error => console.warn('缓存维护启动失败：', error));
+  maintenanceStartup = maintenance.discover().then(async () => {
+    rememberPlanOutputs(await planManager.listPlans());
+    if (!quitting) maintenance.start();
+  }).catch(error => console.warn('缓存维护启动失败：', error));
+  await runtime.startRestoredQueue();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -690,13 +709,17 @@ app.on('before-quit', event => {
   if (quitting) return;
   event.preventDefault(); quitting = true;
   void (async () => {
+    await startup;
     scanRequests.forEach(request => request.controller.abort());
     compressionChecks.forEach(controller => controller.abort());
     repairRequests.forEach(request => request.controller.abort());
     await Promise.allSettled([...repairRequests.values()].map(request => request.promise));
-    await Promise.allSettled([previewService?.shutdown(), playbackService?.shutdown(), streamPlayback?.shutdown(), prober?.shutdown(), cuttingEngine?.shutdown(), stopMediaProcesses()]);
-    await stopMediaProcesses();
-    await maintenance?.close();
-    app.quit();
-  })();
+    await Promise.allSettled([previewService?.shutdown(), playbackService?.shutdown(), streamPlayback?.shutdown(), cuttingEngine?.shutdown(), stopMediaProcesses(), maintenanceStartup, ...ipcWrites]);
+    try {
+      await stopMediaProcesses();
+      await runtime?.close();
+    } finally {
+      await releaseDataDirectory?.();
+    }
+  })().catch(error => console.error('应用退出收尾失败：', error)).finally(() => app.quit());
 });

@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MediaIndexStore, MediaIndexRecord } from '../src/main/services/MediaIndexStore';
 import { CacheMaintenanceService } from '../src/main/services/CacheMaintenanceService';
 import { fileIdentityAsync, ProbedFile } from '../src/main/services/MediaTools';
+import { readMp4Keyframes } from '../src/main/services/Mp4Index';
+import { caseDirectory } from './caseDirectory';
 
 const managers: CacheMaintenanceService[] = [];
 afterEach(async () => { vi.restoreAllMocks(); for (const manager of managers.splice(0)) await manager.close(); });
@@ -15,8 +17,7 @@ const info: ProbedFile = {
 };
 async function setup() {
   const base = path.resolve('../videoCutTool_tmp/20261029-方案索引关联简化/unit');
-  await fs.promises.mkdir(base, { recursive: true });
-  const directory = await fs.promises.mkdtemp(path.join(base, 'store-'));
+  const directory = await caseDirectory(base, 'store-');
   const source = path.join(directory, 'source.mp4'); await fs.promises.writeFile(source, '只读原片哨兵');
   const data = path.join(directory, 'data');
   const maintenance = new CacheMaintenanceService(path.join(directory, 'maintenance')); managers.push(maintenance);
@@ -33,6 +34,54 @@ async function seed(x: Awaited<ReturnType<typeof setup>>, payload?: string) {
 }
 
 describe('共享索引异常不退回重复扫描', () => {
+  it('同一父目录下的两个数据目录独立暂存并发布索引', async () => {
+    const x = await setup();
+    const otherSource = path.join(x.directory, 'other.mp4');
+    await fs.promises.writeFile(otherSource, '另一份素材');
+    const otherIdentity = await fileIdentityAsync(otherSource);
+    const otherMaintenance = new CacheMaintenanceService(path.join(x.directory, 'other-registry'));
+    managers.push(otherMaintenance);
+    const otherStore = new MediaIndexStore(path.join(x.directory, 'other-data'), otherMaintenance);
+    const [first, second] = await Promise.all([
+      x.store.publish(x.source, x.identity, 'frames', info, { points: [0] }),
+      otherStore.publish(otherSource, otherIdentity, 'frames', info, { points: [1] }),
+    ]);
+    expect(await x.store.read(first)).toEqual({ points: [0] });
+    expect(await otherStore.read(second)).toEqual({ points: [1] });
+    expect(await x.store.find(otherSource)).toBeUndefined();
+  });
+  it.each(['正常', '缺失 mdhd', '空样本'])('读取 MP4 采样表并释放句柄（%s）', async kind => {
+    const x = await setup();
+    const box = (name: string, ...payload: Buffer[]) => {
+      const header = Buffer.alloc(8);
+      header.writeUInt32BE(8 + payload.reduce((length, item) => length + item.length, 0));
+      header.write(name, 4, 'ascii');
+      return Buffer.concat([header, ...payload]);
+    };
+    const timeHeader = Buffer.alloc(24);
+    timeHeader.writeUInt32BE(1000, 12);
+    const handler = Buffer.alloc(12);
+    handler.write('vide', 8, 'ascii');
+    const sampleCount = kind === '空样本' ? 0 : 1;
+    const sizes = Buffer.alloc(12);
+    sizes.writeUInt32BE(1, 4);
+    sizes.writeUInt32BE(sampleCount, 8);
+    const decode = Buffer.alloc(sampleCount ? 16 : 8);
+    decode.writeUInt32BE(sampleCount, 4);
+    if (sampleCount) {
+      decode.writeUInt32BE(1, 8);
+      decode.writeUInt32BE(1000, 12);
+    }
+    const table = box('stbl', box('stts', decode), box('stsz', sizes));
+    const track = box('trak', box('mdia', ...(kind === '缺失 mdhd' ? [] : [box('mdhd', timeHeader)]), box('hdlr', handler), box('minf', table)));
+    await fs.promises.writeFile(x.source, box('moov', box('mvhd', timeHeader), track));
+    const open = vi.spyOn(fs.promises, 'open');
+    const result = readMp4Keyframes(x.source, info);
+    if (kind === '正常') await expect(result).resolves.toEqual([{ time: { numerator: '0', denominator: '1000' }, timeMs: 0 }]);
+    else await expect(result).rejects.toThrow(kind === '空样本' ? '样本表没有样本' : '轨道时间头 (mdhd) 缺失');
+    const handle = await open.mock.results[0].value;
+    expect(handle.fd).toBe(-1);
+  });
   it('发布尚未完成时媒体使用者等待同一结果', async () => {
     const x = await setup();
     let reached!: () => void, release!: () => void;

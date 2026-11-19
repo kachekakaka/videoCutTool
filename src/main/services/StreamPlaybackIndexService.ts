@@ -23,8 +23,46 @@ interface IndexJob {
   file: string; identity: string; controller: AbortController; refs: number;
   ready: Promise<void>; done: Promise<void>; data?: IndexData;
   complete: boolean; progress: number; error?: string; errorCode?: 'TIMELINE_DISCONTINUITY'; revision: number;
+  repairScales?: Map<number, number>;
   sortedRevision: number; sortedFrames: number[];
   timings: NonNullable<StreamPreparationStatus['timings']>;
+}
+// 扫描期间只存数值，确认需要修复时才还原成持久化记录。
+class RepairPacketBuffer {
+  private static readonly blockSize = 1024;
+  private readonly blocks: { values: Float64Array; keyframes: Uint8Array }[] = [];
+  private length = 0;
+  private position = 0;
+
+  append(pts: number, dts: number, duration: number, position: number | undefined, key: boolean) {
+    const slot = this.length % RepairPacketBuffer.blockSize;
+    if (!slot) this.blocks.push({
+      values: new Float64Array(RepairPacketBuffer.blockSize * 4),
+      keyframes: new Uint8Array(RepairPacketBuffer.blockSize),
+    });
+    const block = this.blocks[this.blocks.length - 1];
+    const offset = slot * 4;
+    this.position = position ?? this.position;
+    block.values[offset] = pts;
+    block.values[offset + 1] = dts;
+    block.values[offset + 2] = duration;
+    block.values[offset + 3] = this.position;
+    block.keyframes[slot] = Number(key);
+    this.length++;
+  }
+
+  toPackets(): RepairPacket[] {
+    const packets: RepairPacket[] = new Array(this.length);
+    for (let i = 0; i < this.length; i++) {
+      const block = this.blocks[Math.floor(i / RepairPacketBuffer.blockSize)];
+      const slot = i % RepairPacketBuffer.blockSize, offset = slot * 4;
+      packets[i] = {
+        pts: block.values[offset], dts: block.values[offset + 1], duration: block.values[offset + 2],
+        position: block.values[offset + 3], key: block.keyframes[slot] === 1,
+      };
+    }
+    return packets;
+  }
 }
 export interface StreamIndexLease { job: IndexJob; release: () => void }
 const timestampUs = (value: unknown) => {
@@ -127,7 +165,15 @@ export class StreamPlaybackIndexService {
     job.data = { version: 1, identity: job.identity, container, size: (await fs.promises.stat(job.file)).size, originUs: timestampUs(json.format.start_time), baseMs: Math.floor(Math.min(...packets.map((p: any) => timestampUs(p.dts_time))) / 1000), width: video.width, height: video.height, ratio: video.width / video.height * (sar[0] / sar[1] || 1), fps: rate[0] / rate[1] || 30, videoIndex: video.index, audioIndex: audios[0]?.index, streams: streams.map((s: any) => ({ index: s.index, type: s.codec_type, codec: s.codec_name, attachedPicture: Boolean(s.disposition?.attached_pic), default: Boolean(s.disposition?.default) })), frames: [], keys: [], durationMs: 0 };
     const d = job.data;
     d.clocks = Object.fromEntries(streams.map((s: any) => [s.index, s.time_base]));
-    d.repair = { video: [], audio: [], supported: streams.length === 2 && Number(audios[0]?.sample_rate) === 48000 };
+    if (streams.length === 2 && Number(audios[0]?.sample_rate) === 48000) {
+      const scales = streams.map((stream: { index: number; time_base: string }) => {
+        const [num, den] = stream.time_base.split('/').map(Number);
+        return [stream.index, REPAIR_CLOCK * num / den] as const;
+      });
+      if (scales.every(([, scale]: readonly [number, number]) => Number.isSafeInteger(scale) && scale > 0)) {
+        job.repairScales = new Map(scales);
+      }
+    }
     d.info = { durationMs: 0, containerDurationMs: 0, width: d.width, height: d.height, fps: d.fps, displayAspectRatio: d.ratio, videoIndex: d.videoIndex, videoStartMs: (timestampUs(firstVideo.pts_time) - d.originUs) / 1000, timeBase: video.time_base, origin: rational(BigInt(d.originUs), 1000000n), streams: d.streams };
     if (await fileIdentityAsync(job.file) !== job.identity) throw new Error('原视频已变化，请重新打开');
     job.timings.probeMs = performance.now() - began;
@@ -145,9 +191,23 @@ export class StreamPlaybackIndexService {
     const began = performance.now();
     let tail = '', maxEndUs = -Infinity, lastVideoUs = -Infinity, lastVideoPosition = -1;
     const lastDts = new Map<number, number>();
+    const scales = job.repairScales;
+    let repairPackets = scales ? { video: new RepairPacketBuffer(), audio: new RepairPacketBuffer() } : undefined;
+    const fields = ['stream_index', 'pts', 'pts_time', 'dts', 'dts_time', 'duration', 'duration_time', 'pos', 'flags'];
+    const p: Record<string, string | undefined> = Object.create(null);
     const packet = (line: string) => {
       if (!line.trim()) return;
-      const p = Object.fromEntries(line.split('|').map(field => { const at = field.indexOf('='); return [field.slice(0, at), field.slice(at + 1)]; }));
+      for (const field of fields) p[field] = undefined;
+      for (let start = 0; start < line.length;) {
+        const separator = line.indexOf('|', start);
+        const end = separator < 0 ? line.length : separator;
+        const equals = line.indexOf('=', start);
+        if (equals >= 0 && equals < end) {
+          const field = line.slice(start, equals);
+          if (field in p) p[field] = line.slice(equals + 1, end);
+        }
+        start = end + 1;
+      }
       const stream = Number(p.stream_index); if (stream !== d.videoIndex && stream !== d.audioIndex) return;
       const pts = timestampUs(p.pts_time), dts = timestampUs(p.dts_time), pos = Number(p.pos), duration = Number(p.duration_time);
       const positioned = Number.isSafeInteger(pos) && pos >= 0 && pos < d.size;
@@ -156,18 +216,25 @@ export class StreamPlaybackIndexService {
       if (previous !== undefined && (dts < previous - 1000 || dts - previous > 10_000_000)) d.discontinuity = '素材时间戳发生重置或大幅跳变，可修复后继续编辑';
       if (d.container === 'mpegts' && dts >= 95_443_717_688) throw new Error('本次精确播放暂不支持跨 MPEG-TS 时间戳回绕点');
       lastDts.set(stream, dts);
-      if (d.repair && d.clocks) {
-        const [num, den] = d.clocks[stream].split('/').map(Number), scale = REPAIR_CLOCK * num / den;
-        const tick = (value: string) => Number.isSafeInteger(Number(value)) ? Number(value) * scale : NaN;
-        const raw: RepairPacket = { pts: tick(p.pts), dts: tick(p.dts), duration: Number(p.duration) > 0 ? tick(p.duration) : 0, position: positioned ? pos : (stream === d.videoIndex ? d.repair.video : d.repair.audio).at(-1)?.position ?? 0, key: p.flags.includes('K') };
-        if (![raw.pts, raw.dts, raw.duration].every(Number.isSafeInteger) || (stream === d.audioIndex && raw.duration !== 15360)) d.repair.supported = false;
-        if (d.repair.supported) (stream === d.videoIndex ? d.repair.video : d.repair.audio).push(raw);
+      const key = p.flags?.includes('K') === true;
+      if (repairPackets) {
+        const scale = scales!.get(stream)!;
+        const ptsTicks = Number(p.pts), dtsTicks = Number(p.dts), durationTicks = Math.max(0, Number(p.duration) || 0);
+        const repairPts = ptsTicks * scale, repairDts = dtsTicks * scale, repairDuration = durationTicks * scale;
+        if (!Number.isSafeInteger(ptsTicks) || !Number.isSafeInteger(dtsTicks) || !Number.isSafeInteger(durationTicks)
+          || !Number.isSafeInteger(repairPts) || !Number.isSafeInteger(repairDts) || !Number.isSafeInteger(repairDuration)
+          || (stream === d.audioIndex && repairDuration !== 15360)) {
+          repairPackets = undefined;
+        } else {
+          const packets = stream === d.videoIndex ? repairPackets.video : repairPackets.audio;
+          packets.append(repairPts, repairDts, repairDuration, positioned ? pos : undefined, key);
+        }
       }
       maxEndUs = Math.max(maxEndUs, pts + (Number.isFinite(duration) && duration > 0 ? Math.round(duration * 1e6) : 0));
       if (stream === d.videoIndex) {
         if (pos === lastVideoPosition) throw new Error('一个媒体包包含多幅画面，暂不支持此素材的精确逐帧');
         lastVideoPosition = pos; lastVideoUs = pts; d.frames.push(pts); job.revision++;
-        if (p.flags.includes('K')) {
+        if (key) {
           if (d.keys.length && pts <= d.keys[d.keys.length - 1].pts) d.discontinuity = '关键帧时间不连续，可修复后继续编辑';
           d.keys.push({ pts, position: pos, dtsMs: dts / 1000, ticks: Number(p.pts) });
         }
@@ -177,12 +244,15 @@ export class StreamPlaybackIndexService {
     // TS 必须解析包边界；过程只持有时间戳与位置，不生成媒体派生文件。
     await runMediaTool(tool, ['-v', 'error', '-show_packets', '-show_entries', 'packet=stream_index,pts,dts,duration,pts_time,dts_time,duration_time,pos,flags', '-of', 'compact=p=0', job.file], { signal, captureOutput: false, onOutput: chunk => { const lines = (tail + chunk).split(/\r?\n/); tail = lines.pop() || ''; if (tail.length > 16384) throw new Error('索引输出异常'); lines.forEach(packet); } });
     if (tail) packet(tail);
+    if (d.discontinuity && repairPackets) {
+      d.repair = { video: repairPackets.video.toPackets(), audio: repairPackets.audio.toPackets(), supported: true };
+    }
+    repairPackets = undefined;
     if (signal.aborted) throw abortError();
     if (await fileIdentityAsync(job.file) !== job.identity) throw new Error('建立索引时原视频发生变化');
     d.frames.sort((a, b) => a - b);
     if (maxEndUs <= lastVideoUs && d.frames.length > 1) maxEndUs = Math.max(maxEndUs, d.frames.at(-1)! + d.frames.at(-1)! - d.frames.at(-2)!);
     d.durationMs = (maxEndUs - d.originUs) / 1000;
-    if (!d.discontinuity || !d.repair?.supported) d.repair = undefined;
     if (d.info) { d.info.durationMs = d.durationMs; d.info.containerDurationMs = d.durationMs; }
     if (!this.valid(d)) throw new Error('索引时间轴无效，无法保证逐帧准确');
     job.timings.scanMs = performance.now() - began;

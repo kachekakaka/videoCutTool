@@ -14,7 +14,7 @@ internal static class CliLauncher {
     const uint CREATE_SUSPENDED = 4, CREATE_NO_WINDOW = 0x08000000, STARTF_USESTDHANDLES = 0x100;
     const uint WAIT_TIMEOUT = 258, INFINITE = 0xffffffff;
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 1024 * 1024 };
-    static int cancelRequested;
+    static bool cancelRequested, cancelSent;
     static string requestedOutput;
     static string operation;
     static string protocolFailure;
@@ -59,8 +59,17 @@ internal static class CliLauncher {
         result.Append('\\', slashes * 2); return result.Append('"').ToString();
     }
     static void Cancel() {
-        if (Interlocked.Exchange(ref cancelRequested, 1) != 0) return;
-        lock (ControlSync) { try { if (control != null) { control.WriteLine("VCT_CANCEL"); control.Flush(); } } catch (Exception e) { Console.Error.WriteLine(e.Message); } }
+        lock (ControlSync) {
+            cancelRequested = true;
+            SendPendingCancellation();
+        }
+    }
+    // 调用方持有 ControlSync，标记和写入使用同一把锁。
+    static void SendPendingCancellation() {
+        if (!cancelRequested || cancelSent || control == null) return;
+        cancelSent = true;
+        try { control.WriteLine("VCT_CANCEL"); control.Flush(); }
+        catch (Exception e) { Console.Error.WriteLine(e.Message); }
     }
     static int Failure(string code, string message, bool unknown) {
         var result = new Dictionary<string, object> { { "ok", false }, { "status", "failed" }, { "operation", operation }, { "outputPaths", new string[0] }, { "error", new { code = code, message = message } } };
@@ -111,7 +120,11 @@ internal static class CliLauncher {
             started = true;
             Check(AssignProcessToJobObject(job, child.process), "子进程无法加入专属 Job"); assigned = true;
             Close(ref outWrite); Close(ref errWrite); Close(ref inRead);
-            control = new StreamWriter(new FileStream(new SafeFileHandle(inWrite, true), FileAccess.Write), new UTF8Encoding(false)); inWrite = IntPtr.Zero;
+            lock (ControlSync) {
+                control = new StreamWriter(new FileStream(new SafeFileHandle(inWrite, true), FileAccess.Write), new UTF8Encoding(false));
+                inWrite = IntPtr.Zero;
+                SendPendingCancellation();
+            }
             var stdout = new StreamReader(new FileStream(new SafeFileHandle(outRead, true), FileAccess.Read), new UTF8Encoding(false, true)); outRead = IntPtr.Zero;
             var stderr = new StreamReader(new FileStream(new SafeFileHandle(errRead, true), FileAccess.Read), new UTF8Encoding(false)); errRead = IntPtr.Zero;
             string output = null;
@@ -132,11 +145,10 @@ internal static class CliLauncher {
                 finally { stderr.Dispose(); }
             });
             outThread.IsBackground = true; errThread.IsBackground = true; outThread.Start(); errThread.Start();
-            if (cancelRequested != 0) { control.WriteLine("VCT_CANCEL"); control.Flush(); }
             Check(ResumeThread(child.thread) != 0xffffffff, "无法恢复子进程"); Close(ref child.thread);
             var deadline = new Stopwatch(); bool timedOut = false;
             while (WaitForSingleObject(child.process, 50) == WAIT_TIMEOUT) {
-                if (cancelRequested != 0 && !deadline.IsRunning) deadline.Start();
+                lock (ControlSync) { if (cancelRequested && !deadline.IsRunning) deadline.Start(); }
                 if (deadline.ElapsedMilliseconds >= 15000) { timedOut = true; Check(TerminateJobObject(job, 5), "终止本次进程树失败"); WaitForSingleObject(child.process, INFINITE); break; }
             }
             uint code; Check(GetExitCodeProcess(child.process, out code), "读取退出码失败");

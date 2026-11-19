@@ -9,16 +9,17 @@ import { KeyframeProber } from '../src/main/services/KeyframeProber';
 import { MediaIndexStore } from '../src/main/services/MediaIndexStore';
 import { PlanRecordStore } from '../src/main/services/PlanRecordStore';
 import { CacheMaintenanceService } from '../src/main/services/CacheMaintenanceService';
+import { caseDirectory } from './caseDirectory';
 
 afterEach(() => vi.restoreAllMocks());
 async function setup() {
   const base = path.resolve('../videoCutTool_tmp/20261029-方案索引关联简化/unit');
-  await fs.promises.mkdir(base, { recursive: true });
-  const directory = await fs.promises.mkdtemp(path.join(base, 'plans-'));
+  const directory = path.join(await caseDirectory(base, 'plans-'), 'data');
+  await fs.promises.mkdir(directory);
   const source = path.join(directory, 'source.mp4'); await fs.promises.writeFile(source, '原片保留');
   const identity = await fileIdentityAsync(source);
   const indexes = { ready: Promise.resolve(), find: vi.fn().mockRejectedValue(new Error('索引损坏，文件保留')), issues: ['索引损坏，文件保留'] };
-  const engine = { setPlanSaver: vi.fn(), isAccepted: () => false, removeQueued: vi.fn(), restoreQueued: vi.fn() } as unknown as MediaCuttingEngine;
+  const engine = { setPlanSaver: vi.fn(), initQueueState: vi.fn(), isAccepted: () => false, removeQueued: vi.fn(), restoreQueued: vi.fn() } as unknown as MediaCuttingEngine;
   const prober = { store: indexes } as unknown as KeyframeProber;
   const manager = new PlanManager(directory, engine, prober); await manager.ready;
   const draft = new RetentionDraft(source, 10000); draft.addCut(2300); draft.addCut(5100);

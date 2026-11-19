@@ -82,15 +82,20 @@ export class ProcessingTaskService {
       const inspect = () => {
         const snapshot = engine.getExecutionSnapshot(id);
         if (snapshot.progress) for (const listener of this.listeners) listener(snapshot.progress);
-        if (snapshot.storageError || snapshot.completedPersisted || snapshot.record?.status === 'failed' || this.controller.signal.aborted) wake();
+        if (snapshot.storageError || snapshot.completedPersisted || snapshot.record?.status === 'failed' || snapshot.cancelled || this.controller.signal.aborted) wake();
       };
-      unsubscribe = engine.subscribeExecution(inspect);
+      unsubscribe = engine.subscribeExecution(id, inspect);
       this.controller.signal.addEventListener('abort', inspect, { once: true });
       try {
         try { await this.runtime.plans.submitDraft(record); submitted = true; }
         catch (error) { throw new ProcessingError('STORAGE_FAILED', `任务提交或记录保存失败：${String(error)}`, 5); }
         inspect(); await done;
         let snapshot = engine.getExecutionSnapshot(id);
+        let cancellation;
+        if (this.controller.signal.aborted && !snapshot.cancelled && !snapshot.storageError && !snapshot.completedPersisted && snapshot.record?.status !== 'failed') {
+          cancellation = await this.runtime.plans.cancelPlan(id);
+          snapshot = engine.getExecutionSnapshot(id);
+        }
         if (snapshot.storageError) {
           const result = failed(new Error(snapshot.storageError), 'STORAGE_FAILED');
           if (this.mode === 'cli') {
@@ -100,13 +105,10 @@ export class ProcessingTaskService {
           return result;
         }
         if (snapshot.completedPersisted) return { ...base, ok: true, status: 'completed', outputPaths: snapshot.outputPaths, resolvedEncoder: snapshot.record?.resolvedEncoder, warnings: request.operation === 'cut' ? ['按关键帧保全内容；实际起点可能提前、片尾扩出，多个区间可能因扩展重叠。'] : [] };
-        if (this.controller.signal.aborted) {
-          const cancellation = await this.runtime.plans.cancelPlan(id);
-          snapshot = engine.getExecutionSnapshot(id);
-          if (snapshot.completedPersisted) return { ...base, ok: true, status: 'completed', outputPaths: snapshot.outputPaths, resolvedEncoder: snapshot.record?.resolvedEncoder, warnings: [] };
-          if (!cancellation.success || snapshot.storageError) return failed(new Error(cancellation.message || '取消收尾失败'), 'CLEANUP_FAILED');
+        if (snapshot.cancelled || cancellation?.outcome === 'cancelled') {
           return { ...base, ok: false, status: 'cancelled', outputPaths: snapshot.outputPaths, error: { code: 'CANCELLED', message: '用户已取消' } };
         }
+        if (cancellation && !cancellation.outcome) return failed(new Error(cancellation.message || '取消收尾失败'), 'CLEANUP_FAILED');
         return failed(new Error(snapshot.record?.error || '任务执行失败'), 'EXECUTION_FAILED');
       } finally { this.controller.signal.removeEventListener('abort', inspect); }
     } catch (error) {
