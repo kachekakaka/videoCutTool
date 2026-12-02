@@ -689,7 +689,11 @@ export const CutterPage: React.FC<CutterPageProps> = ({
     } catch (err: any) {
       if (!isCurrent()) return;
       console.error('探测视频失败:', err);
-      setNotice({ type: 'error', message: err.message || '探测视频元数据失败' });
+      const message = err?.message || '探测视频元数据失败';
+      const missingMoov = /\.mp4$/i.test(filePath) && /\bmoov atom not found[ \t]*\r?$/im.test(message);
+      setNotice({ type: 'error', message: missingMoov
+        ? '无法打开这个 MP4。文件缺少播放所需的信息，可能是录制未正常结束。如果文件还在录制或复制，请等完成后再打开。'
+        : message });
       setIsLoading(false);
       setStreamPreparationProgress(null);
       cancelStreamPreparation();
