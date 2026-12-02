@@ -1,7 +1,8 @@
 import fs from 'fs';
 import path from 'path';
 import { PlanRecord, PlanChange, PlanListResult, PersistedQueueState, ExecutionCancelResult, ExecutionCancelAllResult } from '../../shared/types';
-import { MediaCuttingEngine } from './MediaCuttingEngine';
+import { MediaCuttingEngine, PlanBusyError } from './MediaCuttingEngine';
+import { canApply, type PlanBatchRequest, type PlanBatchResult, type PlanFilter } from '../../shared/planBatch';
 import { KeyframeProber } from './KeyframeProber';
 import { PlanRecordStore } from './PlanRecordStore';
 import { randomUUID } from 'crypto';
@@ -189,28 +190,31 @@ export class PlanManager {
       this.records.set(saved.id, saved); this.listener?.({ record: structuredClone(saved) }); return saved;
     });
   }
-  async deletePlan(id: string) {
-    if (this.deleting.has(id)) throw new Error('方案正在删除');
-    this.deleting.add(id);
-    let removed: Awaited<ReturnType<MediaCuttingEngine['removeQueued']>>;
-    try {
-      removed = await this.engine.removeQueued(id);
-      await this.ready;
-      return await this.serial(async () => {
-        const deleted = await this.store.delete(id);
-        this.records.delete(id);
-        this.engine.forgetExecution(id);
-        this.listener?.({ deletedId: id });
-        return deleted;
-      });
-    } catch (error) { if (removed) await this.engine.restoreQueued(removed).catch(() => {}); throw error; }
-    finally { this.deleting.delete(id); }
+  async deletePlan(id: string, filter: PlanFilter = 'all') {
+    await this.ready;
+    return this.engine.deleteWithQueue(id, async () => {
+      this.deleting.add(id);
+      try {
+        return await this.serial(async () => {
+          const current = this.records.get(id);
+          if (!current) return false;
+          if ((filter !== 'all' && filter !== current.status) || current.status === 'processing') {
+            throw new PlanBusyError('记录状态已变化');
+          }
+          const deleted = await this.store.delete(id);
+          this.records.delete(id);
+          this.engine.forgetExecution(id);
+          this.listener?.({ deletedId: id });
+          return deleted;
+        });
+      } finally { this.deleting.delete(id); }
+    });
   }
   private checkSubmission(generation: number) {
     if (generation !== this.submissionGeneration) throw new Error(obsoleteSubmission);
     if (this.stopping) throw new Error(stoppingMessage);
   }
-  async submitDraft(record: PlanRecord, saveContent = true, generation = this.submissionGeneration) {
+  async submitDraft(record: PlanRecord, saveContent = true, generation = this.submissionGeneration, expected?: PlanRecord['status']) {
     this.checkSubmission(generation);
     await this.ready;
     if (this.deleting.has(record.id)) throw new Error('方案正在删除');
@@ -223,6 +227,10 @@ export class PlanManager {
     }
     await fs.promises.access(record.sourcePath);
     const accepted = await this.serial(async () => {
+      if (!saveContent && !this.records.has(record.id)) throw new PlanBusyError('方案已删除');
+      if (expected && (this.records.get(record.id)?.status !== expected || this.engine.isAccepted(record.id))) {
+        throw new PlanBusyError('方案状态已变化');
+      }
       if (this.deleting.has(record.id)) throw new Error('方案正在删除');
       if (this.prober.store && !record.compressionOnly) {
         const current = this.records.get(record.id);
@@ -250,8 +258,42 @@ export class PlanManager {
     const plans = (await this.listPlans()).filter(record => record.status === 'ready');
     return this.executeBatch(plans.map(plan => plan.id), generation);
   }
-  executeSelected(ids: string[]) {
-    return this.executeBatch([...new Set(ids)], this.submissionGeneration);
+  beginBatch() {
+    this.checkSubmission(this.submissionGeneration);
+    return this.submissionGeneration;
+  }
+  async applyBatch({ action, filter, ids, generation }: PlanBatchRequest): Promise<PlanBatchResult> {
+    await this.ready;
+    const result: PlanBatchResult = { items: [] };
+    const submits = action === 'execute' || action === 'retry';
+    for (const id of new Set(ids)) {
+      if (submits && (generation !== this.submissionGeneration || this.stopping)) result.stopReason = obsoleteSubmission;
+      if (action === 'delete' && this.engine.storageIssue) result.stopReason = '存储异常，剩余删除已停止';
+      const record = this.records.get(id);
+      if (result.stopReason || !record || (filter !== 'all' && filter !== record.status) || !canApply(action, record.status)) {
+        result.items.push({ id, outcome: 'skipped', reason: result.stopReason || '方案已删除或状态已变化' });
+        continue;
+      }
+      try {
+        if (action === 'delete') {
+          if (!await this.deletePlan(id, filter)) throw new PlanBusyError('方案已删除');
+        } else if (action === 'dequeue') {
+          const removed = await this.engine.cancelQueuedPlan(id);
+          if (!removed.success) {
+            result.items.push({ id, outcome: removed.outcome === 'skipped' ? 'skipped' : 'failed', reason: removed.message });
+            continue;
+          }
+        } else {
+          await this.submitDraft(record, false, generation, record.status);
+        }
+        result.items.push({ id, outcome: 'success' });
+      } catch (error) {
+        const stopped = submits && generation !== this.submissionGeneration;
+        result.items.push({ id, outcome: stopped || error instanceof PlanBusyError ? 'skipped' : 'failed', reason: stopped ? obsoleteSubmission : String(error) });
+        if (action === 'delete' && this.engine.storageIssue) result.stopReason = '存储异常，剩余删除已停止';
+      }
+    }
+    return result;
   }
   private async executeBatch(ids: string[], generation: number) {
     if (this.stopping && generation === this.submissionGeneration) return { total: ids.length, queued: 0, errors: [stoppingMessage] };

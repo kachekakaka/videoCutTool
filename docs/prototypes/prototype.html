@@ -753,6 +753,8 @@
 
     .plans-toolbar {
       display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
       align-items: center;
       justify-content: space-between;
       background: var(--bg-card);
@@ -2613,18 +2615,22 @@
             <button class="filter-btn active" onclick="filterPlans('all', this)">全部方案 (<span id="count-all">2</span>)</button>
             <button class="filter-btn" onclick="filterPlans('ready', this)">⏳ 待执行 (<span id="count-ready">1</span>)</button>
             <button class="filter-btn" onclick="filterPlans('queued', this)">排队中 (<span id="count-queued">0</span>)</button>
+            <button class="filter-btn" onclick="filterPlans('processing', this)">处理中</button>
+            <button class="filter-btn" onclick="filterPlans('failed', this)">失败</button>
             <button class="filter-btn" onclick="filterPlans('completed', this)">✔ 已完成剪辑 (<span id="count-completed">1</span>)</button>
           </div>
           <div style="display: flex; gap: 10px;">
-            <button class="btn" onclick="executeSelectedPrototype()">执行选中项</button>
+            <button class="btn" id="prototype-pause" onclick="prototypePaused = !prototypePaused; renderPlansList(); drainPrototypeQueue()">当前任务完成后暂停</button>
             <button class="btn" onclick="switchTab('cutter')">+ 新建打标方案</button>
             <button class="btn btn-primary" onclick="batchExecutePlans()">🚀 批量执行待办方案</button>
           </div>
         </div>
 
+        <div id="prototype-selection" class="plans-toolbar" style="position:sticky;top:0;z-index:2;justify-content:flex-start"></div>
         <div id="plans-list" style="display: flex; flex-direction: column; gap: 14px;">
           <!-- 动态方案卡片 -->
         </div>
+        <div id="prototype-plan-pages" style="display:flex;gap:12px;align-items:center;justify-content:center"></div>
       </div>
     </div>
 
@@ -3437,6 +3443,7 @@
     let batchRows = [], batchEdit = null, batchSaving = false;
     const batchConfig = { preset: 'balanced', crf: 22, height: 0, gpu: true };
     const selectedPrototypePlans = new Set();
+    let prototypePlanPage = 1, prototypeAnchor = null, prototypePaused = false, prototypeDeleteTargets = null;
     const safeText = value => String(value).replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
     function batchSettings() { return batchEdit ? batchEdit.compress : batchConfig; }
     function addBatchFiles(files) {
@@ -3491,9 +3498,42 @@
       document.getElementById('batch-notice').textContent = `已保存 ${saved} 条，尚未执行；无效项保留。`;
       renderBatch(); renderPlansList();
     }
-    function executeSelectedPrototype() {
-      for (const id of selectedPrototypePlans) { const plan = state.savedPlans.find(item => item.id === id); if (plan && ['ready','failed'].includes(plan.status)) executePlan(id); }
-      selectedPrototypePlans.clear(); renderPlansList();
+    function togglePrototypeCard(id, range, filtered) {
+      const start = filtered.findIndex(p => p.id === prototypeAnchor);
+      if (range && start >= 0) {
+        const end = filtered.findIndex(p => p.id === id);
+        filtered.slice(Math.min(start, end), Math.max(start, end) + 1).forEach(p => selectedPrototypePlans.add(p.id));
+      } else if (range || !selectedPrototypePlans.has(id)) selectedPrototypePlans.add(id);
+      else selectedPrototypePlans.delete(id);
+      prototypeAnchor = id;
+      renderPlansList();
+    }
+    function prototypeButton(label, click) {
+      const button = document.createElement('button');
+      button.className = 'btn'; button.textContent = label; button.onclick = click;
+      return button;
+    }
+    function prototypeDeleteMessage() {
+      return `删除 ${prototypeDeleteTargets.length} 项方案记录？原视频和已导出的文件都会保留。`;
+    }
+    async function applyPrototypeSelection(action, targets) {
+      if (action === '删除方案记录') {
+        prototypeDeleteTargets = targets;
+        const ok = await showPrototypeNotice(action, prototypeDeleteMessage(), true);
+        targets = prototypeDeleteTargets;
+        prototypeDeleteTargets = null;
+        document.getElementById('prototype-notice-confirm').disabled = false;
+        if (!ok) return;
+      }
+      for (const plan of targets) {
+        selectedPrototypePlans.delete(plan.id);
+        if (action === '执行' || action === '重试') { executePlan(plan.id); continue; }
+        const index = prototypeQueue.indexOf(plan.id);
+        if (index >= 0) prototypeQueue.splice(index, 1);
+        if (action === '移出队列') plan.status = 'ready';
+        else state.savedPlans = state.savedPlans.filter(item => item.id !== plan.id);
+      }
+      renderPlansList();
     }
     function renderPlansList() {
       const container = document.getElementById('plans-list');
@@ -3508,29 +3548,71 @@
       document.getElementById('count-completed').innerText = completedCount;
       document.getElementById('plans-count-badge').innerText = readyCount;
 
-      let filtered = state.savedPlans;
-      if (state.currentFilter === 'ready') filtered = filtered.filter(p => p.status === 'ready');
-      if (state.currentFilter === 'completed') filtered = filtered.filter(p => p.status === 'completed');
-      if (state.currentFilter === 'queued') filtered = filtered.filter(p => p.status === 'queued');
+      const filtered = state.savedPlans.filter(p => state.currentFilter === 'all' || p.status === state.currentFilter);
+      const validIds = new Set(filtered.map(p => p.id));
+      for (const id of selectedPrototypePlans) if (!validIds.has(id)) selectedPrototypePlans.delete(id);
+      if (!validIds.has(prototypeAnchor)) prototypeAnchor = null;
+      if (prototypeDeleteTargets) {
+        prototypeDeleteTargets = prototypeDeleteTargets.filter(p => validIds.has(p.id) && p.status !== 'processing');
+        document.getElementById('prototype-notice-message').textContent = prototypeDeleteMessage();
+        document.getElementById('prototype-notice-confirm').disabled = !prototypeDeleteTargets.length;
+      }
+      document.getElementById('prototype-pause').textContent = prototypePaused ? '恢复队列' : '当前任务完成后暂停';
+      const pages = Math.max(1, Math.ceil(filtered.length / 50));
+      prototypePlanPage = Math.min(prototypePlanPage, pages);
+      const visible = filtered.slice((prototypePlanPage - 1) * 50, prototypePlanPage * 50);
+      const onPage = visible.filter(p => selectedPrototypePlans.has(p.id)).length;
+      const bar = document.getElementById('prototype-selection');
+      bar.replaceChildren(prototypeButton('选择本页 ' + visible.length + ' 项', () => {
+        for (const p of visible) {
+          if (onPage === visible.length) selectedPrototypePlans.delete(p.id);
+          else selectedPrototypePlans.add(p.id);
+        }
+        renderPlansList();
+      }));
+      if (onPage === visible.length && selectedPrototypePlans.size < filtered.length) bar.append(prototypeButton('选择全部 ' + filtered.length + ' 个筛选结果', () => {
+        filtered.forEach(p => selectedPrototypePlans.add(p.id)); renderPlansList();
+      }));
+      const selected = filtered.filter(p => selectedPrototypePlans.has(p.id));
+      if (selected.length) {
+        bar.append(`已选 ${selected.length} 项（本页 ${onPage} 项，其他页 ${selected.length - onPage} 项）`);
+        for (const [action, status] of [['执行','ready'],['重试','failed'],['移出队列','queued'],['删除方案记录',null]]) {
+          const targets = selected.filter(p => status ? p.status === status : p.status !== 'processing');
+          if (targets.length) bar.append(prototypeButton(`${action}（${targets.length}）`, () => applyPrototypeSelection(action, targets)));
+        }
+        bar.append(prototypeButton('清除选择', () => { selectedPrototypePlans.clear(); prototypeAnchor = null; renderPlansList(); }));
+      } else bar.append('Ctrl 加选或取消 · Shift 连续选择');
+      const nav = document.getElementById('prototype-plan-pages');
+      nav.replaceChildren();
+      if (pages > 1) {
+        if (prototypePlanPage > 1) nav.append(prototypeButton('上一页', () => { prototypePlanPage--; renderPlansList(); }));
+        nav.append(`第 ${prototypePlanPage} / ${pages} 页`);
+        if (prototypePlanPage < pages) nav.append(prototypeButton('下一页', () => { prototypePlanPage++; renderPlansList(); }));
+      }
 
       if (filtered.length === 0) {
         container.innerHTML = `<div style="text-align: center; padding: 40px; color: var(--text-dim);">当前筛选下暂无方案</div>`;
         return;
       }
 
-      filtered.slice(0, 50).forEach((plan) => {
+      visible.forEach((plan) => {
         const isCompleted = plan.status === 'completed';
         const busy = ['queued', 'processing'].includes(plan.status);
         const card = document.createElement('div');
         card.className = 'plan-card';
+        if (selectedPrototypePlans.has(plan.id)) card.style.borderColor = '#a78bfa';
+        card.onclick = e => {
+          if (e.target.closest('button')) return;
+          if (e.shiftKey || e.ctrlKey || e.target.matches('input')) togglePrototypeCard(plan.id, e.shiftKey, filtered);
+        };
 
         card.innerHTML = `
           <div class="plan-info">
             <div class="plan-title">
-              <input type="checkbox" aria-label="选择方案" ${selectedPrototypePlans.has(plan.id) ? 'checked' : ''} ${busy || isCompleted ? 'disabled' : ''} onchange="this.checked ? selectedPrototypePlans.add('${plan.id}') : selectedPrototypePlans.delete('${plan.id}')" />
+              <input type="checkbox" aria-label="选择方案" ${selectedPrototypePlans.has(plan.id) ? 'checked' : ''} />
               <span>${safeText(plan.title)}</span><span style="color:#bc8cff;font-size:11px">${plan.compressionOnly ? '整片压缩' : plan.exportPrecision === 'frame' ? '精确导出' : plan.compressEnabled ? '智能降码' : '快速无损'}</span>
               <span class="status-tag ${isCompleted ? 'completed' : 'ready'}">
-                ${isCompleted ? '✔ 已完成 · 100%' : plan.status === 'queued' ? '等待处理' : plan.status === 'processing' ? '处理中' : '⏳ 待执行'}
+                ${isCompleted ? '✔ 已完成 · 100%' : plan.status === 'queued' ? '等待处理' : plan.status === 'processing' ? '处理中' : plan.status === 'failed' ? '失败' : '⏳ 待执行'}
               </span>
               ${plan.spatialCrop ? `<span class="spatial-badge" title="包含画幅裁切配置">📐 ${plan.spatialCrop}</span>` : ''}
               ${plan.masksCount ? `<span class="spatial-badge" title="包含去水印遮罩">💧 ${plan.masksCount}处去水印</span>` : ''}
@@ -3575,6 +3657,8 @@
     }
 
     function filterPlans(type, btn) {
+      if (state.currentFilter === type) return;
+      prototypePlanPage = 1; prototypeAnchor = null;
       state.currentFilter = type;
       selectedPrototypePlans.clear();
       document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
@@ -3659,11 +3743,12 @@
       drainPrototypeQueue();
     }
     function drainPrototypeQueue() {
-      if (prototypeRunning) return;
+      if (prototypeRunning || prototypePaused) return;
       let plan;
       while (prototypeQueue.length && !plan) { const id = prototypeQueue.shift(); plan = state.savedPlans.find(item => item.id === id); }
       if (!plan) return;
       prototypeRunning = true;
+      plan.status = 'processing'; plan.progressPercent = null; plan.progressStage = '准备中'; renderPlansList();
       setTimeout(() => {
         if (!state.savedPlans.includes(plan)) { prototypeRunning = false; drainPrototypeQueue(); return; }
         plan.status = 'processing'; plan.progressPercent = null; plan.progressStage = '检查视频'; renderPlansList();

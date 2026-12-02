@@ -88,7 +88,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   deletePlan: (id: string): Promise<boolean> => ipcRenderer.invoke('plan:delete', id),
   executePlan: (id: string): Promise<{ success: boolean; message: string; queued?: boolean; active?: boolean }> => ipcRenderer.invoke('plan:execute', id),
   batchExecutePlans: (): Promise<{ total: number; queued: number }> => ipcRenderer.invoke('plan:batchExecute'),
-  executeSelectedPlans: ids => ipcRenderer.invoke('plan:executeSelected', ids),
+  beginPlanBatch: () => ipcRenderer.invoke('plan:beginBatch'),
+  applyPlanBatch: request => ipcRenderer.invoke('plan:applyBatch', request),
   showItemInFolder: (fullPath: string): Promise<void> => ipcRenderer.invoke('shell:showItemInFolder', fullPath),
 
   // 任务执行控制与调度管理

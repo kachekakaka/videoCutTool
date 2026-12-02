@@ -7,6 +7,7 @@ import { ConfigService } from '../src/main/services/ConfigService';
 import { KeyframeProber } from '../src/main/services/KeyframeProber';
 import { MediaCuttingEngine } from '../src/main/services/MediaCuttingEngine';
 import { PlanManager } from '../src/main/services/PlanManager';
+import { batchLimit, planActions, type PlanBatchRequest } from '../src/shared/planBatch';
 import { BatchCompressionService } from '../src/main/services/BatchCompressionService';
 import { CompressionPreviewService } from '../src/main/services/CompressionPreviewService';
 import { PlaybackPreviewService } from '../src/main/services/PlaybackPreviewService';
@@ -452,9 +453,12 @@ handle('plan:cancelAllExecutions', async () => planManager.cancelAllPlans());
 handle('plan:save', async (_event, record: PlanRecord) => { validateRecord(record); await files.check(record.sourcePath); return planManager.savePlan(record); });
 handle('plan:delete', async (_event, id: string) => { requestId(id); return planManager.deletePlan(id); });
 handle('plan:execute', async (_event, id: string) => { requestId(id); return planManager.executePlan(id); });
-handle('plan:executeSelected', async (_event, ids: string[]) => {
-  if (!Array.isArray(ids) || ids.length > 10000) throw new Error('方案选择无效');
-  ids.forEach(id => requestId(id)); return planManager.executeSelected(ids);
+handle('plan:beginBatch', () => planManager.beginBatch());
+handle('plan:applyBatch', async (_event, request: PlanBatchRequest) => {
+  if (!request || !planActions.includes(request.action) || !['all', 'ready', 'queued', 'processing', 'completed', 'failed'].includes(request.filter)
+    || !Number.isSafeInteger(request.generation) || !Array.isArray(request.ids) || request.ids.length > batchLimit) throw new Error('批量操作参数无效');
+  for (const id of request.ids) requestId(id);
+  return planManager.applyBatch(request);
 });
 const compressionChecks = new Map<string, AbortController>();
 handle('compress:inspectFile', async (event, file: string, id: string) => {

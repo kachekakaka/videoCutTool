@@ -71,7 +71,8 @@ export interface ElectronAPI {
   deletePlan: (id: string) => Promise<boolean>;
   executePlan: (id: string) => Promise<{ success: boolean; message: string; queued?: boolean; active?: boolean }>;
   batchExecutePlans: () => Promise<{ total: number; queued: number; errors?: string[] }>;
-  executeSelectedPlans: (ids: string[]) => Promise<{ total: number; queued: number; errors: string[] }>;
+  beginPlanBatch: () => Promise<number>;
+  applyPlanBatch: (request: import('./shared/planBatch').PlanBatchRequest) => Promise<import('./shared/planBatch').PlanBatchResult>;
   showItemInFolder: (fullPath: string) => Promise<void>;
 
   // 任务执行控制与调度管理

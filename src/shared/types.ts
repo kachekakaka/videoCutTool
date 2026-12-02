@@ -253,7 +253,7 @@ export interface PersistedQueueState {
 export interface ExecutionCancelResult {
   success: boolean;
   message?: string;
-  outcome?: 'cancelled' | 'completed' | 'failed' | 'pending-final';
+  outcome?: 'cancelled' | 'completed' | 'failed' | 'pending-final' | 'skipped';
   error?: string;
   outputPaths?: string[];
 }

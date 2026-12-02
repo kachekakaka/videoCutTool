@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CacheMaintenanceService } from '../src/main/services/CacheMaintenanceService';
 import { MediaCuttingEngine } from '../src/main/services/MediaCuttingEngine';
 import { PlanManager } from '../src/main/services/PlanManager';
+import { PlanRecordStore } from '../src/main/services/PlanRecordStore';
+import { submitPlanBatches } from '../src/shared/planBatch';
 import { RetentionDraft } from '../src/shared/RetentionDraft';
 import { fileIdentityAsync } from '../src/main/services/MediaTools';
 import type { KeyframeProber } from '../src/main/services/KeyframeProber';
@@ -96,6 +98,88 @@ afterEach(() => {
 });
 
 describe('任务执行停止、队列暂停与手动优先调度 (ExecutionControl)', () => {
+  it('派发中的一项继续运行，其余四项撤回；删除复核筛选并保留媒体文件', async () => {
+    const ctx = await createFixture();
+    const entered = deferred<void>(), finish = deferred<void>();
+    const ids = ['pick-a', 'pick-b', 'pick-c', 'pick-d', 'pick-e'];
+    vi.spyOn(ctx.prober, 'probe').mockImplementation(async () => {
+      entered.resolve(); await finish.promise; throw new Error('结束模拟处理');
+    });
+    try {
+      await ctx.planManager.pauseQueue();
+      for (const id of ids) {
+        await ctx.planManager.savePlan(ctx.makeRecord(id, id));
+        await ctx.planManager.executePlan(id);
+      }
+      await ctx.planManager.resumeQueue();
+      await entered.promise;
+      const req = { ids, filter: 'all', generation: 0 } as const;
+      const withdrawn = await ctx.planManager.applyBatch({ ...req, action: 'dequeue' });
+      expect(withdrawn.items.map(item => item.outcome)).toEqual(['skipped', 'success', 'success', 'success', 'success']);
+      expect(ctx.engine.getActivePlanId()).toBe(ids[0]);
+      const stale = await ctx.planManager.applyBatch({ ...req, filter: 'queued', action: 'delete' });
+      expect(stale.items.every(item => item.outcome === 'skipped')).toBe(true);
+      const output = path.join(ctx.directory, 'pick-b.mp4');
+      await fs.promises.writeFile(output, '已有成片');
+      const deleted = await ctx.planManager.applyBatch({ ...req, action: 'delete' });
+      expect(deleted.items.map(item => item.outcome)).toEqual(['skipped', 'success', 'success', 'success', 'success']);
+      expect((await ctx.planManager.listPlans()).map(p => p.id)).toEqual([ids[0]]);
+      expect(await fs.promises.readFile(output, 'utf8')).toBe('已有成片');
+      expect(await fs.promises.readFile(ctx.source, 'utf8')).toBe('视频源测试内容');
+    } finally { finish.resolve(); await ctx.cleanup(); }
+  });
+  it.each([false, true])('删除记录失败恢复队列顺序和优先项，恢复写盘失败=%s', async failRestore => {
+    const ctx = await createFixture();
+    const ids = ['queue-a', 'queue-b', 'queue-c'];
+    try {
+      await ctx.planManager.pauseQueue();
+      for (const id of ids) {
+        await ctx.planManager.savePlan(ctx.makeRecord(id, id));
+        await ctx.planManager.executePlan(id);
+      }
+      ctx.engine.initQueueState(true, ids[1], ids);
+      const remove = vi.spyOn(PlanRecordStore.prototype, 'delete').mockRejectedValue(new Error('记录写盘失败'));
+      ctx.engine.setQueueStateSaver(async state => {
+        if (failRestore && state.priorityPlanId === ids[1]) throw new Error('恢复写盘失败');
+        await ctx.planManager.saveQueueState(state);
+      });
+      const results = await ctx.planManager.applyBatch({ ids: failRestore ? ids.slice(1) : [ids[1]], filter: 'queued', action: 'delete', generation: 0 });
+      expect(results.items[0]).toMatchObject({ outcome: 'failed', reason: expect.stringContaining('记录写盘失败') });
+      expect(remove).toHaveBeenCalledTimes(1);
+      expect(ctx.engine.getState()).toMatchObject({ queuedIds: ids, priorityPlanId: ids[1], activePlanId: null });
+      if (failRestore) {
+        expect(results.items[1].outcome).toBe('skipped');
+        expect(ctx.engine.storageIssue).toContain('恢复写盘失败');
+        await expect(ctx.engine.resumeQueue()).rejects.toThrow();
+        ctx.engine.setQueueStateSaver(state => ctx.planManager.saveQueueState(state));
+        await ctx.engine.retryPendingWrites();
+      }
+      expect(JSON.parse(await fs.promises.readFile(path.join(ctx.directory, 'queue_state.json'), 'utf8'))).toMatchObject({ queuedIds: ids, priorityPlanId: ids[1] });
+    } finally { await ctx.cleanup(); }
+  });
+  it.each([true, false])('跨请求提交 10001 个 ID，批间停止=%s', async stop => {
+    const ctx = await createFixture();
+    try {
+      const ids = Array.from({ length: 10001 }, (_, n) => 'record-' + n);
+      const last = ctx.makeRecord(ids[10000], '最后一条');
+      await ctx.planManager.savePlan(last);
+      await ctx.planManager.pauseQueue();
+      const sizes: number[] = [];
+      const items = await submitPlanBatches({ ids, generation: ctx.planManager.beginBatch(), filter: 'all', action: 'execute' }, async request => {
+        sizes.push(request.ids.length);
+        const result = await ctx.planManager.applyBatch(request);
+        if (stop && sizes.length === 1) await ctx.planManager.cancelAllPlans();
+        return result;
+      });
+      expect(sizes).toEqual([10000, 1]);
+      expect(items.map(item => item.id)).toEqual(ids);
+      expect(items[10000].outcome).toBe(stop ? 'skipped' : 'success');
+      if (stop) {
+        expect(ctx.engine.getState().queuedIds).toEqual([]);
+        expect((await ctx.planManager.applyBatch({ ids: [last.id], filter: 'all', action: 'execute', generation: ctx.planManager.beginBatch() })).items[0].outcome).toBe('success');
+      }
+    } finally { await ctx.cleanup(); }
+  });
   it.each(['resume', 'priority'])('出队快照落盘前全部停止（%s）', async mode => {
     const ctx = await createFixture();
     const entered = deferred<void>(), release = deferred<void>();
@@ -159,11 +243,13 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
       await ctx.planManager.savePlan(b);
       await new Promise(resolve => setTimeout(resolve, 5));
       await ctx.planManager.savePlan(a);
-      const batch = mode === 'selected' ? ctx.planManager.executeSelected([a.id, b.id]) : ctx.planManager.batchExecute();
+      const batch = mode === 'selected' ? ctx.planManager.applyBatch({ action: 'execute', ids: [a.id, b.id], filter: 'all', generation: ctx.planManager.beginBatch() }) : ctx.planManager.batchExecute();
       await Promise.all([started.promise, checking.promise]);
       expect(await ctx.planManager.cancelAllPlans()).toMatchObject({ success: true, activeCancelled: true });
       release.resolve();
-      expect(await batch).toMatchObject({ total: 2, queued: 1, errors: [expect.stringContaining('停止')] });
+      expect(await batch).toMatchObject(mode === 'selected'
+        ? { items: [{ id: a.id, outcome: 'success' }, { id: b.id, outcome: 'skipped', reason: expect.stringContaining('停止') }] }
+        : { total: 2, queued: 1, errors: [expect.stringContaining('停止')] });
       const saved = JSON.parse(await fs.promises.readFile(path.join(ctx.plansDir, b.id + '.json'), 'utf8'));
       expect(saved.status).toBe('ready');
       expect(probe.mock.calls.map(([file]) => file)).toEqual([a.sourcePath]);

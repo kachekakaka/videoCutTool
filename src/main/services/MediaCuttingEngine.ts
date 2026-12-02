@@ -37,6 +37,8 @@ type ActiveRun = {
 };
 export type PlanStatusListener = (event: { planId: string; status: ExecutionStatus; outputPath?: string; error?: string; record?: PlanRecord }) => void;
 
+export class PlanBusyError extends Error {}
+
 export class MediaCuttingEngine {
   private ffmpegPath: string;
   private ffprobePath: string;
@@ -347,48 +349,58 @@ export class MediaCuttingEngine {
     this.queue.push(job);
     this.notify(record);
   }
-  /** 删除与派发在同一事件循环同步检查、移出；调用方随后持久化删除。 */
-  async removeQueued(id: string): Promise<Job | undefined> {
+  private deletingQueued = false;
+  get storageIssue() { return this.storageError; }
+
+  /** 队列编辑串行，记录落盘前保留恢复所需的顺序与优先项。 */
+  deleteWithQueue(id: string, removeRecord: () => Promise<boolean>): Promise<boolean> {
+    return this.editQueue(() => this.deleteQueuedRecord(id, removeRecord));
+  }
+  private async deleteQueuedRecord(id: string, removeRecord: () => Promise<boolean>) {
     if (this.drainingBarrier || this.getActivePlanId() === id || this.hasPendingFinal(id) || this.pendingCancelReady?.id === id
       || this.pendingReadyCompensations.has(id) || this.pendingCleanupFailed.has(id) || this.submitting.has(id)) {
-      throw new Error('方案正在处理或保存，完成后可删除');
+      throw new PlanBusyError('方案正在处理或保存，完成后可删除');
     }
     const index = this.queue.findIndex(job => job.record.id === id);
-    if (index < 0) return undefined;
+    if (this.storageError) throw new Error(this.storageError);
+    if (index < 0) return removeRecord();
+    this.deletingQueued = true;
     const [job] = this.queue.splice(index, 1);
-    this.accepted.delete(id);
     const prevPriority = this.priorityPlanId;
     if (this.priorityPlanId === id) this.priorityPlanId = null;
     this.stateChanged();
     this.notifyQueueState();
     try {
       await this.persistQueueState();
+      const removed = await removeRecord();
+      this.accepted.delete(id);
+      return removed;
     } catch (err) {
       this.queue.splice(index, 0, job);
       this.accepted.set(id, job);
       this.priorityPlanId = prevPriority;
       this.stateChanged();
       this.notifyQueueState();
+      try { await this.persistQueueState(); }
+      catch (restoreError) {
+        const message = `删除失败：${String(err)}。恢复队列快照失败：${String(restoreError)}`;
+        this.queueStateWriteFailed(message);
+        throw new Error(message);
+      }
       throw err;
+    } finally {
+      this.deletingQueued = false;
+      this.startDrain();
     }
-    return job;
-  }
-  async restoreQueued(job: Job): Promise<void> {
-    this.accepted.set(job.record.id, job);
-    this.queue.push(job);
-    this.stateChanged();
-    this.notifyQueueState();
-    await this.persistQueueState();
-    this.startDrain();
   }
   async cancelQueuedPlan(id: string): Promise<ExecutionCancelResult> {
     return this.editQueue(() => this.removeAndReset(id));
   }
   private async removeAndReset(id: string): Promise<ExecutionCancelResult> {
-    if (this.drainingBarrier) return { success: false, message: '当前正在执行全部停止' };
-    if (this.getActivePlanId() === id) return { success: false, message: '方案正在处理中，请使用停止导出' };
+    if (this.drainingBarrier) return { success: false, outcome: 'skipped', message: '当前正在执行全部停止' };
+    if (this.getActivePlanId() === id) return { success: false, outcome: 'skipped', message: '方案正在处理中，请使用停止导出' };
     const index = this.queue.findIndex(job => job.record.id === id);
-    if (index < 0) return { success: false, message: '方案未在排队列表中' };
+    if (index < 0) return { success: false, outcome: 'skipped', message: '方案未在排队列表中' };
     const [job] = this.queue.splice(index, 1);
     this.accepted.delete(id);
     const prevPriority = this.priorityPlanId;
@@ -626,6 +638,7 @@ queueStateWriteFailed(error: unknown) {
   }
 
   private nextDispatchIndex() {
+    if (this.deletingQueued) return -1;
     if (this.queuePaused && this.restoredPriorityHeld) return -1;
     const index = this.queuePaused ? this.queue.findIndex(job => job.record.id === this.priorityPlanId) : 0;
     const job = this.queue[index];

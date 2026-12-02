@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { PlanRecord, EXECUTION_STAGE_LABELS } from '../../shared/types';
 import { COMPRESS_PRESETS } from '../../shared/compressPresets';
+import { canApply, planActions, submitPlanBatches, type PlanAction, type PlanFilter } from '../../shared/planBatch';
 import {
   FolderKanban,
   CheckCircle2,
@@ -29,37 +30,48 @@ interface PlansPageProps {
   isActive?: boolean;
 }
 
+const actionLabels = { execute: '执行', retry: '重试', dequeue: '移出队列', delete: '删除方案记录' };
+
 export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) => {
   const { plans, issues, engine, loading, error, refresh: fetchPlans } = useAppData();
   const [notice, setNotice] = useState('');
   const [page, setPage] = useState(1);
-  const [filter, setFilter] = useState<'all' | 'ready' | 'queued' | 'processing' | 'completed' | 'failed'>('all');
+  const [filter, changeFilter] = useState<PlanFilter>('all');
   const [executingId, setExecutingId] = useState<string | null>(null);
-  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchAction, setBatchAction] = useState<PlanAction | 'all' | null>(null);
+  const batchRunning = batchAction !== null;
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const anchor = React.useRef<string | null>(null);
+  const [resultDetails, setResultDetails] = useState<string[]>([]);
   const batchLock = React.useRef(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [planToDelete, setPlanToDelete] = useState<PlanRecord | null>(null);
+  const [deleteIds, setDeleteIds] = useState<string[] | null>(null);
   const [planToStop, setPlanToStop] = useState<PlanRecord | null>(null);
   const [confirmCancelAll, setConfirmCancelAll] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
   const [retryingSave, setRetryingSave] = useState(false);
 
-  useEffect(() => setPage(1), [filter]);
-  useEffect(() => setSelectedIds([]), [filter, page]);
+  function clearSelection() { setSelectedIds([]); anchor.current = null; }
+  function setFilter(next: PlanFilter) {
+    if (filter === next) return;
+    clearSelection();
+    setDeleteIds(null);
+    changeFilter(next);
+    setPage(1);
+  }
 
   // Esc 键关闭所有模态框
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (planToDelete) setPlanToDelete(null);
+        setDeleteIds(null);
         if (planToStop) setPlanToStop(null);
         if (confirmCancelAll) setConfirmCancelAll(false);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [planToDelete, planToStop, confirmCancelAll]);
+  }, [planToStop, confirmCancelAll]);
 
   const handleExecuteSingle = async (planId: string) => {
     setExecutingId(planId);
@@ -78,7 +90,7 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
   const handleBatchExecute = async () => {
     if (batchLock.current) return;
     batchLock.current = true;
-    setBatchRunning(true);
+    setBatchAction('all');
     try {
       if (window.electronAPI) {
         const result = await window.electronAPI.batchExecutePlans();
@@ -88,18 +100,26 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
       setNotice(`批量执行失败：${String(err)}`);
     } finally {
       batchLock.current = false;
-      setBatchRunning(false);
+      setBatchAction(null);
     }
   };
 
-  const handleSelectedExecute = async () => {
-    if (batchLock.current || !selectedIds.length) return;
-    batchLock.current = true; setBatchRunning(true);
+  const applySelection = async (action: PlanAction, targets: PlanRecord[]) => {
+    const api = window.electronAPI;
+    if (!api || batchLock.current || !targets.length) return;
+    batchLock.current = true; setBatchAction(action);
+    setResultDetails([]);
     try {
-      const result = await window.electronAPI?.executeSelectedPlans(selectedIds);
-      if (result) { setNotice(`已接受 ${result.queued} / ${result.total} 个选中方案${result.errors.length ? '；' + result.errors.join('；') : ''}`); setSelectedIds([]); }
-    } catch (error) { setNotice(`执行选中项失败：${String(error)}`); }
-    finally { batchLock.current = false; setBatchRunning(false); }
+      const titles = new Map(targets.map(plan => [plan.id, plan.title]));
+      const generation = action === 'execute' || action === 'retry' ? await api.beginPlanBatch() : 0;
+      const items = await submitPlanBatches({ action, filter, ids: [...titles.keys()], generation }, api.applyPlanBatch);
+      const done = new Set(items.filter(item => item.outcome === 'success').map(item => item.id));
+      const skipped = items.filter(item => item.outcome === 'skipped').length;
+      setSelectedIds(ids => ids.filter(id => !done.has(id)));
+      setNotice(`${actionLabels[action]}：成功 ${done.size} 项，跳过 ${skipped} 项，失败 ${items.length - done.size - skipped} 项`);
+      setResultDetails(items.filter(item => item.outcome !== 'success').map(item => `${titles.get(item.id)}：${item.reason}`));
+    } catch (error) { setNotice(`${actionLabels[action]}失败：${String(error)}`); }
+    finally { batchLock.current = false; setBatchAction(null); }
   };
 
   const handleTogglePause = async () => {
@@ -131,22 +151,6 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
       }
     } catch (err) {
       setNotice(`指定优先失败：${String(err)}`);
-    }
-  };
-
-  const handleCancelQueued = async (planId: string) => {
-    if (!window.electronAPI) return;
-    try {
-      const result = await window.electronAPI.cancelPlanExecution(planId);
-      if (result.message) {
-        setNotice(result.message);
-      } else if (result.success) {
-        setNotice('方案已移出队列并恢复为待执行状态');
-      } else {
-        setNotice('移出队列失败');
-      }
-    } catch (err) {
-      setNotice(`移出队列失败：${String(err)}`);
     }
   };
 
@@ -204,21 +208,11 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
     }
   };
 
-  const handleDeleteClick = (plan: PlanRecord) => {
-    setPlanToDelete(plan);
-  };
+  const handleDeleteClick = (plan: PlanRecord) => setDeleteIds([plan.id]);
 
   const handleConfirmDelete = async () => {
-    if (!planToDelete) return;
-    const targetId = planToDelete.id;
-    setPlanToDelete(null);
-    if (window.electronAPI) {
-      try {
-        await window.electronAPI.deletePlan(targetId);
-      } catch (err) {
-        setNotice(`删除方案失败：${String(err)}`);
-      }
-    }
+    setDeleteIds(null);
+    await applySelection('delete', deleteTargets);
   };
 
   const handleCopyJson = (plan: PlanRecord) => {
@@ -234,28 +228,42 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
   };
 
   // 过滤方案
-  const filteredPlans = plans.filter((p) => {
-    if (filter === 'ready') return p.status === 'ready';
-    if (filter === 'queued') return p.status === 'queued';
-    if (filter === 'processing') return p.status === 'processing';
-    if (filter === 'completed') return p.status === 'completed';
-    if (filter === 'failed') return p.status === 'failed';
-    return true;
-  });
+  const filteredPlans = React.useMemo(() => plans.filter(p => filter === 'all' || p.status === filter), [plans, filter]);
 
   const readyCount = plans.filter((p) => p.status === 'ready').length;
   const processingCount = plans.filter((p) => p.status === 'processing').length;
   const completedCount = plans.filter((p) => p.status === 'completed').length;
   const failedCount = plans.filter((p) => p.status === 'failed').length;
   const queuedCount = plans.filter(p => p.status === 'queued').length;
-  const canCancelAll = batchRunning || Boolean(engine.activePlanId || engine.queuedIds.length || engine.priorityPlanId);
+  const submitting = batchAction === 'all' || batchAction === 'execute' || batchAction === 'retry';
+  const canCancelAll = submitting || Boolean(engine.activePlanId || engine.queuedIds.length || engine.priorityPlanId);
   const pendingResult = engine.pendingResultMessage;
   const pages = Math.max(1, Math.ceil(filteredPlans.length / 50)), visiblePage = Math.min(page, pages);
   const visiblePlans = filteredPlans.slice((visiblePage - 1) * 50, visiblePage * 50);
   useEffect(() => {
-    const eligible = new Set(visiblePlans.filter(plan => ['ready', 'failed'].includes(plan.status)).map(plan => plan.id));
-    setSelectedIds(ids => ids.filter(id => eligible.has(id)));
-  }, [plans, filter, page, visiblePage]);
+    const eligible = new Set(filteredPlans.map(plan => plan.id));
+    if (anchor.current && !eligible.has(anchor.current)) anchor.current = null;
+    setSelectedIds(ids => ids.every(id => eligible.has(id)) ? ids : ids.filter(id => eligible.has(id)));
+    const removable = new Set(filteredPlans.filter(plan => canApply('delete', plan.status)).map(plan => plan.id));
+    setDeleteIds(ids => ids && !ids.every(id => removable.has(id)) ? ids.filter(id => removable.has(id)) : ids);
+  }, [filteredPlans]);
+  const selected = new Set(selectedIds);
+  const picked = filteredPlans.filter(plan => selected.has(plan.id));
+  const onPage = visiblePlans.filter(plan => selected.has(plan.id)).length;
+  const fullPage = visiblePlans.length > 0 && onPage === visiblePlans.length;
+  const pendingDelete = new Set(deleteIds);
+  const deleteTargets = filteredPlans.filter(plan => pendingDelete.has(plan.id) && canApply('delete', plan.status));
+  function selectCard(id: string, range: boolean) {
+    if (batchRunning) return;
+    const start = filteredPlans.findIndex(plan => plan.id === anchor.current);
+    if (range && start >= 0) {
+      const end = filteredPlans.findIndex(plan => plan.id === id);
+      for (const plan of filteredPlans.slice(Math.min(start, end), Math.max(start, end) + 1)) selected.add(plan.id);
+    } else if (range || !selected.has(id)) selected.add(id);
+    else selected.delete(id);
+    anchor.current = id;
+    setSelectedIds([...selected]);
+  }
 
   return (
     <div className="flex-1 h-full overflow-y-auto px-8 py-6">
@@ -265,6 +273,7 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
             {engine.storageError && <p>{engine.storageError}</p>}
             {pendingResult && !notice.includes(pendingResult) && <p>{pendingResult}</p>}
             {notice && <p>{notice}</p>}
+            {!!resultDetails.length && <details><summary>查看跳过和失败原因（{resultDetails.length}）</summary><p className="max-h-48 overflow-auto whitespace-pre-line">{resultDetails.join('\n')}</p></details>}
             {error && <p>{error}</p>}
             {(engine.storageError || retryingSave) && (
               <button type="button" className="underline disabled:opacity-60" disabled={retryingSave} onClick={handleRetrySave}>
@@ -275,7 +284,7 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
         )}
         {issues.length > 0 && <details className="p-3 text-amber-200 bg-amber-500/10 rounded-xl text-xs"><summary>方案恢复与读取提示（{issues.length}）</summary>{issues.map((issue, index) => <p className="mt-2 break-all" key={index}>{issue}</p>)}</details>}
         {/* 顶部标题与控制栏 */}
-        <div className="flex items-center justify-between pb-6 border-b border-white/10">
+        <div className="flex flex-col gap-4 pb-6 border-b border-white/10">
           <div>
             <h1 className="text-xl font-bold text-white flex items-center gap-2.5">
               <FolderKanban className="w-5 h-5 text-blue-400" />
@@ -285,13 +294,14 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
               </span>
             </h1>
             <p className="text-xs text-zinc-400 mt-1">
-              集中管理裁剪与整片压缩方案，勾选后提交后台队列，已完成方案支持定位产物
+              执行队列 · {engine.storageError ? '等待保存' : engine.queuePaused ? '已暂停派发' : '自动执行中'}　{plans.find(p => p.id === engine.activePlanId)?.title}
+              {engine.progress?.percent != null && engine.activePlanId === engine.progress.planId && ` · ${engine.progress.percent}%`}
             </p>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             {/* 标签筛选器 */}
-            <div className="flex items-center bg-black/40 border border-white/10 p-1 rounded-xl gap-1">
+            <div className="flex flex-wrap items-center bg-black/40 border border-white/10 p-1 rounded-xl gap-1">
               <button
                 onClick={() => setFilter('all')}
                 className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all focus-visible:ring-2 focus-visible:ring-blue-500 ${
@@ -313,8 +323,8 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
                 <Clock className="w-3.5 h-3.5 text-amber-400" />
                 <span>待执行 ({readyCount})</span>
               </button>
-              {queuedCount > 0 && <button onClick={() => setFilter('queued')} className={`px-3 py-1.5 rounded-lg text-xs ${filter === 'queued' ? 'bg-blue-600 text-white' : 'text-blue-300'}`}>排队中 ({queuedCount})</button>}
-              {processingCount > 0 && (
+              {(queuedCount > 0 || filter === 'queued') && <button onClick={() => setFilter('queued')} className={`px-3 py-1.5 rounded-lg text-xs ${filter === 'queued' ? 'bg-blue-600 text-white' : 'text-blue-300'}`}>排队中 ({queuedCount})</button>}
+              {(processingCount > 0 || filter === 'processing') && (
                 <button
                   onClick={() => setFilter('processing')}
                   className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-all focus-visible:ring-2 focus-visible:ring-blue-500 ${
@@ -338,7 +348,7 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
                 <span>已完成 ({completedCount})</span>
               </button>
-              {failedCount > 0 && (
+              {(failedCount > 0 || filter === 'failed') && (
                 <button
                   onClick={() => setFilter('failed')}
                   className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-all focus-visible:ring-2 focus-visible:ring-rose-500 ${
@@ -360,7 +370,7 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
                 onClick={handleBatchExecute}
                 className="px-4 py-2 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold flex items-center gap-2 transition-all shadow-lg shadow-blue-500/25 active:scale-95 focus-visible:ring-2 focus-visible:ring-blue-400"
               >
-                {batchRunning ? (
+                {batchAction === 'all' ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
                     <span>批量排队中...</span>
@@ -393,7 +403,7 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
               ) : (
                 <>
                   <Pause className="w-3.5 h-3.5 text-amber-400" />
-                  <span>暂停队列</span>
+                  <span>当前任务完成后暂停</span>
                 </>
               )}
             </button>
@@ -438,11 +448,21 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
           </div>
         )}
 
-        <div className="flex gap-4 items-center text-xs text-zinc-300">
-          <label className="flex items-center gap-2"><input type="checkbox" disabled={batchRunning}
-            checked={visiblePlans.some(plan => ['ready', 'failed'].includes(plan.status)) && visiblePlans.filter(plan => ['ready', 'failed'].includes(plan.status)).every(plan => selectedIds.includes(plan.id))}
-            onChange={e => setSelectedIds(e.target.checked ? visiblePlans.filter(plan => ['ready', 'failed'].includes(plan.status)).map(plan => plan.id) : [])} />选择本页可执行项</label>
-          <button disabled={batchRunning || !selectedIds.length} onClick={handleSelectedExecute} className="px-3 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-40 text-white">执行选中项（{selectedIds.length}）</button>
+        <div className="sticky top-0 z-10 flex flex-wrap gap-3 items-center rounded-xl bg-[#212433] border border-white/10 p-3 text-xs text-zinc-200">
+          <label className="flex items-center gap-2"><input type="checkbox" disabled={batchRunning || !visiblePlans.length} checked={fullPage}
+            ref={el => { if (el) el.indeterminate = onPage > 0 && !fullPage; }}
+            onChange={e => { for (const plan of visiblePlans) { if (e.target.checked) selected.add(plan.id); else selected.delete(plan.id); } setSelectedIds([...selected]); }} />选择本页 {visiblePlans.length} 项</label>
+          {fullPage && picked.length < filteredPlans.length && <button disabled={batchRunning} className="text-blue-300" onClick={() => setSelectedIds(filteredPlans.map(p => p.id))}>选择全部 {filteredPlans.length} 个筛选结果</button>}
+          {picked.length > 0 ? <>
+            <span>已选 {picked.length} 项（本页 {onPage} 项，其他页 {picked.length - onPage} 项）</span>
+            {planActions.map(action => {
+              const targets = picked.filter(plan => canApply(action, plan.status));
+              return targets.length > 0 && <button key={action} disabled={batchRunning}
+                className={`px-3 py-2 rounded-lg disabled:opacity-50 ${action === 'delete' ? 'text-rose-300 border border-rose-400/40' : 'bg-indigo-600 text-white'}`}
+                onClick={() => action === 'delete' ? setDeleteIds(targets.map(plan => plan.id)) : void applySelection(action, targets)}>{actionLabels[action]}（{targets.length}）</button>;
+            })}
+            <button disabled={batchRunning} onClick={clearSelection}>清除选择</button>
+          </> : <span className="text-zinc-400">Ctrl 加选或取消 · Shift 连续选择</span>}
         </div>
         {/* 方案卡片列表 */}
         {filteredPlans.length === 0 ? (
@@ -469,7 +489,8 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
               return (
                 <div
                   key={plan.id}
-                  className={`p-5 rounded-2xl border transition-all shadow-xl flex flex-col justify-between ${
+                  onClick={e => { if ((e.ctrlKey || e.shiftKey) && !(e.target as Element).closest('button,input,a,label')) selectCard(plan.id, e.shiftKey); }}
+                  className={`p-5 rounded-2xl border transition-all shadow-xl flex flex-col justify-between ${selected.has(plan.id) ? 'ring-2 ring-indigo-400' : ''} ${
                     isCompleted
                       ? 'bg-[#161b22]/90 border-emerald-500/30'
                       : isProcessing
@@ -483,8 +504,8 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
                   <div>
                     <div className="flex flex-wrap items-start justify-between gap-3 mb-2">
                       <div className="flex items-center gap-2 flex-1 min-w-0">
-                        <input type="checkbox" aria-label={`选择方案 ${plan.title}`} disabled={batchRunning || !['ready', 'failed'].includes(plan.status)} checked={selectedIds.includes(plan.id)}
-                          onChange={e => setSelectedIds(ids => e.target.checked ? [...new Set([...ids, plan.id])] : ids.filter(id => id !== plan.id))} />
+                        <input type="checkbox" aria-label={`选择方案 ${plan.title}`} disabled={batchRunning} checked={selected.has(plan.id)}
+                          onChange={e => selectCard(plan.id, Boolean((e.nativeEvent as MouseEvent).shiftKey))} />
                         <FileVideo className="w-4 h-4 text-blue-400 shrink-0" />
                         <h3 className="text-sm font-bold text-white truncate" title={plan.title}>
                           {plan.title}
@@ -687,7 +708,7 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
                           )}
                           <button
                             type="button"
-                            onClick={() => handleCancelQueued(plan.id)}
+                            onClick={() => void applySelection('dequeue', [plan])}
                             disabled={actionLoading}
                             className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-zinc-300 hover:text-white font-medium flex items-center gap-1 transition-all text-xs"
                             title="移出调度队列，恢复为待执行状态"
@@ -754,7 +775,7 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
                       {/* 删除按钮 */}
                       <button
                         onClick={() => handleDeleteClick(plan)}
-                        disabled={isProcessing}
+                        disabled={isProcessing || batchRunning}
                         className="p-1.5 rounded-lg bg-white/5 hover:bg-rose-500/15 text-rose-400/80 hover:text-rose-300 transition-colors focus-visible:ring-2 focus-visible:ring-rose-500/40"
                         title={isProcessing ? '处理中，完成后可删除' : isQueued ? '移出队列并删除方案' : '删除方案'}
                       >
@@ -771,10 +792,10 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
       </div>
 
       {/* 应用内置暗黑确认删除模态框（彻底消除白底系统弹窗） */}
-      {planToDelete && (
+      {deleteIds && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 animate-in fade-in select-none"
-          onClick={() => setPlanToDelete(null)}
+          onClick={() => setDeleteIds(null)}
         >
           <div
             className="w-full max-w-md rounded-2xl bg-[#161b22] border border-rose-500/30 p-6 shadow-2xl text-left relative animate-in zoom-in-95"
@@ -790,12 +811,12 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
                 </h3>
                 <p className="text-xs text-zinc-300 mb-2 leading-relaxed">
                   即将永久删除方案记录：
-                  <span className="text-rose-300 font-mono font-semibold block mt-1 truncate" title={planToDelete.title}>
-                    「{planToDelete.title}」
+                  <span className="text-rose-300 font-mono font-semibold block mt-1 truncate">
+                    {deleteTargets.length} 项 {deleteTargets.length === 1 && `· ${deleteTargets[0].title}`}
                   </span>
                 </p>
                 <p className="text-[11px] text-zinc-400 leading-normal">
-                  此操作仅移除方案管理中心内的配置卡片，绝不会删除您的原始视频文件。
+                  原视频和已导出的文件都会保留。排队中的方案会同时移出队列。
                 </p>
               </div>
             </div>
@@ -803,7 +824,7 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
             <div className="mt-6 flex items-center justify-end gap-3">
               <button
                 type="button"
-                onClick={() => setPlanToDelete(null)}
+                onClick={() => setDeleteIds(null)}
                 className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-zinc-300 hover:text-white text-xs font-semibold transition-all focus-visible:ring-2 focus-visible:ring-blue-500 active:scale-95"
               >
                 取消 (Esc)
@@ -811,6 +832,7 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
               <button
                 type="button"
                 onClick={handleConfirmDelete}
+                disabled={batchRunning || !deleteTargets.length}
                 className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold transition-all shadow-lg shadow-rose-600/30 active:scale-95 focus-visible:ring-2 focus-visible:ring-rose-400 flex items-center gap-1.5"
               >
                 <Trash2 className="w-3.5 h-3.5" />
