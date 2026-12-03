@@ -5,7 +5,7 @@ import { useAppData } from '../AppDataContext';
 import { FileVideo, Package, Plus, Save, Trash2 } from 'lucide-react';
 
 interface Row { id: string; path: string; key: string; title: string; media?: CompressionFile; checking: boolean; error?: string }
-const defaults = (): CompressConfig => ({ enabled: true, preset: 'balanced', crf: 22, hardwareAcceleration: true });
+const defaults = (): CompressConfig => ({ enabled: true, preset: 'balanced', hardwareAcceleration: true });
 const pathKey = (path: string) => /win/i.test(navigator.platform) ? path.replace(/\\/g, '/').toLowerCase() : path;
 const baseName = (path: string) => path.split(/[\\/]/).pop() || path;
 const button = 'px-3 py-2 rounded-xl border border-white/10 bg-white/5 hover:bg-white/10 text-xs disabled:opacity-40 disabled:cursor-not-allowed';

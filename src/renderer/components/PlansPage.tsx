@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { PlanRecord, EXECUTION_STAGE_LABELS } from '../../shared/types';
-import { COMPRESS_PRESETS } from '../../shared/compressPresets';
+import { COMPRESS_PRESETS, formatCompressQuality } from '../../shared/compressPresets';
 import { canApply, planActions, submitPlanBatches, type PlanAction, type PlanFilter } from '../../shared/planBatch';
 import {
   FolderKanban,
@@ -519,9 +519,7 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
                           <span className="text-[11px] bg-purple-500/15 text-purple-300 border border-purple-500/30 px-2 py-0.5 rounded-full flex items-center gap-1 font-mono font-medium" title={plan.compress.preset === 'custom' ? '自定义 CRF 压缩' : COMPRESS_PRESETS[plan.compress.preset]?.summary}>
                             <span>📦</span>
                             <span>
-                              {plan.compress.preset === 'custom'
-                                ? `自定义 (CRF ${plan.compress.crf ?? 22})`
-                                : `${COMPRESS_PRESETS[plan.compress.preset]?.title || '降码'} (CRF ${plan.compress.crf ?? COMPRESS_PRESETS[plan.compress.preset]?.defaultCrf ?? 22})`}
+                              {plan.compress.preset === 'custom' ? '自定义' : COMPRESS_PRESETS[plan.compress.preset].title} ({formatCompressQuality(plan.compress, plan.resolvedEncoder)})
                             </span>
                           </span>
                         ) : (
@@ -553,7 +551,7 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
                         {isCompleted ? (
                           <span className="text-xs bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 px-2.5 py-0.5 rounded-full flex items-center gap-1 font-bold">
                             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                            <span>已完成 · 100%</span>
+                            <span>{plan.skipReason ? '已跳过' : '已完成 · 100%'}</span>
                           </span>
                         ) : isProcessing ? (
                           <span className="text-xs bg-blue-500/20 text-blue-300 border border-blue-500/30 px-2.5 py-0.5 rounded-full flex items-center gap-1 font-bold animate-pulse">
@@ -598,6 +596,7 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
                       </div>
                     )}
                     {/* 失败原因提示 */}
+                    {isCompleted && plan.skipReason && <p className="mb-3 text-xs text-amber-200">{plan.skipReason}</p>}
                     {isFailed && plan.error && (
                       <div className="mb-3 p-2 rounded-xl bg-rose-950/30 border border-rose-500/20 text-[11px] font-sans text-rose-300 flex items-center gap-1.5">
                         <AlertCircle className="w-3.5 h-3.5 shrink-0 text-rose-400" />

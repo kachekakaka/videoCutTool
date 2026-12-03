@@ -26,7 +26,7 @@ const AppContent: React.FC = () => {
         if (config.notifyOnExportComplete !== false) {
           const fileName = event.outputPath ? event.outputPath.split(/[\\/]/).pop() : '剪辑产物';
           setGlobalToast({
-            message: `剪辑完成：${fileName}`,
+            message: event.record?.skipReason ?? `导出完成：${fileName}`,
             outputPath: event.outputPath,
           });
         }

@@ -170,9 +170,36 @@ async function probeUncached(file: string, ffprobe: string, signal?: AbortSignal
     fps, videoIndex: video.index, timeBase: video.time_base, videoStartMs: (Number(video.start_time || 0) - Number(data.format?.start_time || 0)) * 1000,
     displayAspectRatio: rotated ? 1 / displayRatio : displayRatio,
     origin: secondsTime(String(data.format?.start_time ?? '0')),
-    streams: rawStreams.map((stream: any) => ({ index: stream.index, type: stream.codec_type, codec: stream.codec_name, language: stream.tags?.language, attachedPicture: Boolean(stream.disposition?.attached_pic), default: Boolean(stream.disposition?.default) })),
+    streams: rawStreams.map((stream: any) => ({ index: stream.index, type: stream.codec_type, codec: stream.codec_name, bitRate: Number(stream.bit_rate) || Number(stream.tags?.BPS) || undefined, language: stream.tags?.language, attachedPicture: Boolean(stream.disposition?.attached_pic), default: Boolean(stream.disposition?.default) })),
   };
 }
+/** 目标体积以原片平均码率为基准。音轨缺少码率时仅读取片头少量包。 */
+export async function targetVideoBitRate(file: string, info: ProbedFile, percent: number, ffprobe: string, signal?: AbortSignal): Promise<number> {
+  const audio = info.streams.filter(stream => stream.type === 'audio');
+  let audioRate = audio.reduce((sum, stream) => sum + (stream.bitRate || 0), 0);
+  const unknown = audio.filter(stream => !stream.bitRate);
+  if (unknown.length) {
+    const data = await runMediaTool(ffprobe, ['-v', 'error', '-read_intervals', '%+#512', '-show_packets', '-show_entries', 'packet=stream_index,size,duration_time,pts_time', '-of', 'json', file], { signal, timeoutMs: 30000 });
+    const packets: Array<{ stream_index: number; size: string; duration_time?: string; pts_time?: string }> = JSON.parse(data).packets || [];
+    for (const stream of unknown) {
+      const track = packets.filter(packet => packet.stream_index === stream.index);
+      const hasDurations = track.every(packet => Number(packet.duration_time) > 0);
+      const duration = hasDurations ? track.reduce((sum, packet) => sum + Number(packet.duration_time), 0)
+        : Number(track.at(-1)?.pts_time) - Number(track[0]?.pts_time);
+      const measured = hasDurations ? track : track.slice(0, -1);
+      const bytes = measured.reduce((sum, packet) => sum + Number(packet.size), 0);
+      if (!(duration > 0 && bytes > 0)) throw new Error('无法估算保留音轨的码率，请使用画质模式');
+      audioRate += bytes * 8 / duration;
+    }
+  }
+  const bytes = (await fs.promises.stat(file)).size;
+  const videoCount = info.streams.filter(stream => stream.type === 'video' && !stream.attachedPicture).length;
+  // 为封装预留 1%，多路视频均分剩余预算，预览沿用同一预算。
+  const rate = Math.floor((bytes * 8000 / info.durationMs * (percent / 100) * 0.99 - audioRate) / videoCount);
+  if (!Number.isSafeInteger(rate) || rate < 1000) throw new Error('目标体积太小，保留音轨后的视频码率不足，请提高百分比');
+  return rate;
+}
+
 export function fileIdentity(file: string): string {
   const stat = fs.statSync(file);
   const resolved = path.resolve(file);

@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { CompressConfig, PreviewSample } from '../../shared/types';
-import { COMPRESS_PRESETS } from '../../shared/compressPresets';
+import { COMPRESS_PRESETS, formatCompressQuality } from '../../shared/compressPresets';
 import { formatTimecode, parseTimecodeToMs } from './VideoPlayer';
 import {
   calculateSplitPercentFromEvent,
@@ -287,7 +287,7 @@ export const VideoCompareView: React.FC<VideoCompareViewProps> = ({
 
   const currentSample = cachedSamples[currentSampleIndex];
   const presetMeta = config.preset !== 'custom' ? COMPRESS_PRESETS[config.preset] : null;
-  const crfDisplay = config.crf ?? presetMeta?.defaultCrf ?? 22;
+  const qualityLabel = formatCompressQuality(config, currentSample?.resolvedEncoder);
 
   const formatBytes = (bytes: number) => {
     if (bytes < 1024) return `${bytes} B`;
@@ -317,7 +317,7 @@ export const VideoCompareView: React.FC<VideoCompareViewProps> = ({
               <span>画质对比</span>
             </span>
             <span className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-white/5 border border-white/10 text-zinc-300">
-              {config.preset === 'custom' ? '自定义' : presetMeta?.title} (CRF {crfDisplay})
+              {config.preset === 'custom' ? '自定义' : presetMeta?.title} ({qualityLabel})
             </span>
           </div>
         </div>
@@ -475,7 +475,7 @@ export const VideoCompareView: React.FC<VideoCompareViewProps> = ({
 
               <div className="absolute top-3 right-3 z-20 bg-black/60 backdrop-blur-md px-2.5 py-1 rounded-md border border-white/10 text-white text-[11px] font-mono flex items-center gap-1.5 pointer-events-none shadow-md">
                 <span className="w-2 h-2 rounded-full bg-purple-400" />
-                <span>降码 CRF {crfDisplay} ({formatBytes(currentSample.compressedSizeBytes)})</span>
+                <span>降码 {qualityLabel} ({formatBytes(currentSample.compressedSizeBytes)})</span>
               </div>
 
               {zoomLevel > 1 && (
@@ -514,7 +514,7 @@ export const VideoCompareView: React.FC<VideoCompareViewProps> = ({
               <div className="relative w-full h-full bg-[#141824] rounded-xl border border-white/10 overflow-hidden flex flex-col">
                 <div className="px-3 py-1.5 bg-black/40 border-b border-white/10 flex items-center justify-between text-[11px] font-mono">
                   <span className="text-purple-300 font-bold flex items-center gap-1.5">
-                    <span className="w-1.5 h-1.5 rounded-full bg-purple-400" /> 降码 (CRF {crfDisplay})
+                    <span className="w-1.5 h-1.5 rounded-full bg-purple-400" /> 降码 ({qualityLabel})
                   </span>
                   <span className="text-emerald-400 font-bold">
                     画格 {formatBytes(currentSample.compressedSizeBytes)}

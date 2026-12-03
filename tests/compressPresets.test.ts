@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { buildCompressArgs, COMPRESS_PRESETS } from '../src/shared/compressPresets';
+import { buildCompressArgs, COMPRESS_PRESETS, formatCompressQuality, selectCompressPreset } from '../src/shared/compressPresets';
 
 describe('buildCompressArgs', () => {
   it('应当为高画质预设生成 libx264 CRF18 与音频流复制参数', () => {
@@ -28,6 +28,21 @@ describe('buildCompressArgs', () => {
     expect(args).toContain('copy');
   });
 
+  it('从自定义切到高压缩后，应当按实际编码器选择画质', () => {
+    const config = selectCompressPreset({ enabled: true, preset: 'custom', crf: 24 }, COMPRESS_PRESETS.high_compression);
+    expect(config.crf).toBeUndefined();
+    for (const [encoder, option, quality, label] of [
+      ['nvenc', '-cq', '30', 'CQ 30'],
+      ['cpu', '-crf', '24', 'CRF 24'],
+      ['qsv', '-global_quality', '26', '全局质量 26'],
+    ] as const) {
+      const args = buildCompressArgs('in.mp4', 'out.mp4', config, encoder);
+      expect(args).toContain(option);
+      expect(args[args.indexOf(option) + 1]).toBe(quality);
+      expect(formatCompressQuality(config, encoder)).toBe(label);
+    }
+  });
+
   it('应当为降至1080p预设生成正确的分辨率缩放滤镜', () => {
     const args = buildCompressArgs('input.mp4', 'output.mp4', {
       enabled: true,
@@ -40,22 +55,17 @@ describe('buildCompressArgs', () => {
     expect(args).toContain('copy');
   });
 
-  it('NVENC 加速启用时应当使用 h264_nvenc 与 CQ 参数', () => {
-    const args = buildCompressArgs(
-      'input.mp4',
-      'output.mp4',
-      {
-        enabled: true,
-        preset: 'balanced',
-      },
-      'nvenc'
-    );
+  it.each([['high_quality', '26'], ['balanced', '28'], ['high_compression', '30']] as const)('NVIDIA %s 使用 H.265、P5 和对应 CQ', (preset, cq) => {
+    const args = buildCompressArgs('in.mp4', 'out.mp4', { enabled: true, preset, crf: 22 }, 'nvenc');
+    expect(args.join(' ')).toContain(`-c:v hevc_nvenc -cq ${cq} -preset p5`);
+  });
 
-    expect(args).toContain('h264_nvenc');
-    expect(args).toContain('-cq');
-    expect(args).toContain('23');
-    expect(args).toContain('-c:a');
-    expect(args).toContain('copy');
+  it.each(['cpu', 'qsv', 'nvenc'] as const)('目标体积模式用平均码率覆盖 %s 的画质参数', encoder => {
+    const args = buildCompressArgs('in.mp4', 'out.mp4', { enabled: true, preset: 'balanced', targetSizePercent: 60 }, encoder, { targetVideoBitRate: 2500000 });
+    expect(args.join(' ')).toContain('-b:v 2500000');
+    expect(args).not.toContain('-cq');
+    expect(args).not.toContain('-crf');
+    expect(args).not.toContain('-global_quality');
   });
 
   it('铁律校验：所有预设必须强制包含 -c:a copy', () => {

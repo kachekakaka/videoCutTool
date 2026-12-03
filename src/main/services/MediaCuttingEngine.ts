@@ -5,10 +5,10 @@ import { PlanRecord, CutResult, MediaRetentionPlan, CompressConfig, ExecutionSta
 import { ExecutionProgressTracker, ExecutionStep } from './ExecutionProgress';
 import { RetentionDraft } from '../../shared/RetentionDraft';
 import { formatTaskTimestamp } from '../../shared/timeUtils';
-import { buildCompressArgs, buildScaleFilterArgs } from '../../shared/compressPresets';
+import { buildCompressArgs, buildScaleFilterArgs, compressVideoCodec } from '../../shared/compressPresets';
 import { addTime, subtractTime, ceilMicroseconds, formatMicroseconds, millisecondsTime } from '../../shared/mediaTime';
 import { KeyframeProber } from './KeyframeProber';
-import { abortError, fileIdentityAsync, needsTimestampRepair, presentationStart, presentationStartTime, probeFile, ProbedFile, resolveTool, runMediaTool } from './MediaTools';
+import { abortError, fileIdentityAsync, needsTimestampRepair, presentationStart, presentationStartTime, probeFile, ProbedFile, resolveTool, runMediaTool, targetVideoBitRate } from './MediaTools';
 import { resolveFormats, resolveNormalizationExtension, retainedStreams } from './MediaFormatResolver';
 import { resolveOutputBatch, resolveOutputDirectory } from './OutputPathResolver';
 import { buildSpatialFiltergraph, hasSpatialEffects, spatialOutputSize, validateSpatial, Dimension } from '../../shared/spatialFiltergraph';
@@ -304,6 +304,7 @@ export class MediaCuttingEngine {
       const snapshot = structuredClone(record); snapshot.status = 'queued'; delete snapshot.error;
       delete snapshot.outputPaths;
       delete snapshot.resolvedEncoder;
+      delete snapshot.skipReason;
       snapshot.completedAt = null;
       snapshot.outputPath = snapshot.compressionOnly ? null : '';
       if (snapshot.compressionOnly) {
@@ -459,7 +460,7 @@ cancelActivePlan(id: string): Promise<ExecutionCancelResult> {
 
   private protectedResult(record: PlanRecord, pending: boolean): ExecutionCancelResult {
     const outputPaths = record.outputPaths ?? (record.outputPath ? [record.outputPath] : []);
-    const result = record.status === 'completed' ? '方案已完成' : `导出失败：${record.error || '任务执行失败'}`;
+    const result = record.status === 'completed' ? record.skipReason || '方案已完成' : `导出失败：${record.error || '任务执行失败'}`;
     const extraPaths = outputPaths.filter(file => !result.includes(file));
     const files = extraPaths.length ? `，已保留成品：${extraPaths.join('、')}` : '';
     return {
@@ -733,7 +734,7 @@ queueStateWriteFailed(error: unknown) {
           const outputPaths = result.outputPaths ?? (result.success && result.outputPath ? [result.outputPath] : []);
           const outputPath = outputPaths[0] ?? (processing.compressionOnly ? null : '');
           final = result.success
-            ? { ...processing, status: 'completed', outputPath, outputPaths, resolvedEncoder: result.resolvedEncoder, completedAt: new Date().toISOString(), error: undefined }
+            ? { ...processing, status: 'completed', outputPath, outputPaths, skipReason: result.skipReason, resolvedEncoder: result.resolvedEncoder, completedAt: new Date().toISOString(), error: undefined }
             : { ...processing, status: 'failed', outputPath, outputPaths, resolvedEncoder: undefined, completedAt: null, error: result.error || '剪辑失败' };
         } catch (error) {
           const failed = { status: 'failed' as const, outputPaths: [], completedAt: null, resolvedEncoder: undefined, error: error instanceof Error ? error.message : String(error) };
@@ -821,9 +822,8 @@ queueStateWriteFailed(error: unknown) {
   private async probeEncoderSupportFor(ffmpegPath: string, config: CompressConfig, signal?: AbortSignal): Promise<Encoder> {
     if (signal?.aborted) throw abortError();
     if (config.hardwareAcceleration === false || config.encoder === 'cpu') return 'cpu';
-    const target = config.preset === 'high_compression' ? 'hevc' : 'h264';
     const requested = config.encoder || 'auto';
-    const key = `${ffmpegPath}:${target}:${requested}`;
+    const key = `${ffmpegPath}:${compressVideoCodec(config.preset, 'nvenc')}:${compressVideoCodec(config.preset, 'qsv')}:${requested}`;
     const existing = this.cachedEncoders.get(key); if (existing) return existing;
     let job = this.encoderJobs.get(key);
     if (!job || job.controller.signal.aborted) {
@@ -831,6 +831,7 @@ queueStateWriteFailed(error: unknown) {
       const promise = (async (): Promise<Encoder> => {
       const choices: Encoder[] = requested === 'auto' ? ['nvenc', 'qsv'] : [requested as Encoder];
       for (const encoder of choices) {
+        const target = compressVideoCodec(config.preset, encoder);
         try {
           await runMediaTool(executable, ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=256x144:r=25:d=0.12', '-c:v', `${target}_${encoder}`, '-f', 'null', '-'], { timeoutMs: 12000, signal: controller.signal });
           return encoder;
@@ -867,6 +868,7 @@ queueStateWriteFailed(error: unknown) {
 
 /** 单次导出固定配置并借用共享资源，队列与共享服务的关闭责任仍归原引擎。 */
 class PlanExecution {
+  private targetRate?: number;
   constructor(
     private readonly ffmpegPath: string,
     readonly ffprobePath: string,
@@ -885,7 +887,9 @@ class PlanExecution {
   }
   async compressFile(input: string, output: string, config: CompressConfig, encoder: Encoder = 'cpu', signal?: AbortSignal, spatialFilterArgs?: string[], progressKey?: string, cpuRetry = false, stripCover = false, prepared?: ProbedFile): Promise<void> {
     const info = prepared || await probeFile(input, this.ffprobePath, signal);
-    await this.runStep(progressKey, buildCompressArgs(input, output, config, encoder, { streams: retainedStreams(info.streams, stripCover), stripCover: false, spatialFilterArgs }), info.durationMs, signal, cpuRetry);
+    const targetRate = config.targetSizePercent === undefined ? undefined
+      : this.targetRate ?? await targetVideoBitRate(input, info, config.targetSizePercent, this.ffprobePath, signal);
+    await this.runStep(progressKey, buildCompressArgs(input, output, config, encoder, { streams: retainedStreams(info.streams, stripCover), stripCover: false, spatialFilterArgs, targetVideoBitRate: targetRate }), info.durationMs, signal, cpuRetry);
   }
   private async cut(source: string, segment: PlanSegment, output: string, streams: MediaStreamInfo[], signal?: AbortSignal, offset = millisecondsTime(0), progressKey?: string, prepared?: ProbedFile) {
     let startUs = ceilMicroseconds(addTime(segment.seekTime || millisecondsTime(segment.safeRange.startMs), offset));
@@ -969,7 +973,7 @@ class PlanExecution {
     const concat = configurations.length > 1 ? `${configurations.map((_, i) => `[done${i}]`).join('')}streamselect@spatial=inputs=${configurations.length}:map=0` : '[done0]null';
     const scale = buildScaleFilterArgs(config)[1];
     parts.push(`${concat}${scale ? ',' + scale : ''}[spatialVideo]`);
-    await this.runStep(progressKey, buildCompressArgs(input, output, config, encoder, { streams: info.streams, stripCover: false, videoFilterGraph: { graph: parts.join(';'), streamIndex: info.videoIndex, output: 'spatialVideo', timeBase: info.timeBase } }), info.durationMs, signal, cpuRetry);
+    await this.runStep(progressKey, buildCompressArgs(input, output, config, encoder, { streams: info.streams, stripCover: false, targetVideoBitRate: this.targetRate, videoFilterGraph: { graph: parts.join(';'), streamIndex: info.videoIndex, output: 'spatialVideo', timeBase: info.timeBase } }), info.durationMs, signal, cpuRetry);
   }
   async executeSnapshot(data: PlanExecutionData, signal?: AbortSignal): Promise<CutResult> {
     const { plan, source: boundSource, compressionOnly } = data;
@@ -998,10 +1002,13 @@ class PlanExecution {
       const needCompress = !precise && (Boolean(plan.compress?.enabled) || hasSpatial);
       const effectiveCompressConfig: CompressConfig = (plan.compress && plan.compress.enabled)
         ? plan.compress
-        : { enabled: true, preset: 'balanced', crf: 22 };
-      const formats = precise ? { intermediateExtension: '.nut', outputExtension: '.mp4' } : resolveFormats(plan.sourcePath, info.streams, needCompress ? effectiveCompressConfig : undefined, plan.stripOriginalCover !== false);
-      if (plan.requestedOutputPath && (plan.outputs.length !== 1 || path.extname(plan.requestedOutputPath).toLowerCase() !== formats.outputExtension)) throw new Error('指定输出路径与输出容器不兼容');
+        : { enabled: true, preset: 'balanced' };
+      if (needCompress && effectiveCompressConfig.targetSizePercent !== undefined) {
+        this.targetRate = await targetVideoBitRate(plan.sourcePath, info, effectiveCompressConfig.targetSizePercent, this.ffprobePath, signal);
+      }
       let encoder: Encoder | undefined = precise ? 'cpu' : needCompress ? await this.probeEncoderSupport(effectiveCompressConfig, signal) : undefined;
+      const formats = precise ? { intermediateExtension: '.nut', outputExtension: '.mp4' } : resolveFormats(plan.sourcePath, info.streams, needCompress ? effectiveCompressConfig : undefined, plan.stripOriginalCover !== false, encoder);
+      if (plan.requestedOutputPath && (plan.outputs.length !== 1 || path.extname(plan.requestedOutputPath).toLowerCase() !== formats.outputExtension)) throw new Error('指定输出路径与输出容器不兼容');
       const encode = async (output: string, work: (selected: Encoder, retry: boolean) => Promise<void>) => {
         try { await work(encoder!, false); }
         catch (error) {
@@ -1086,6 +1093,16 @@ class PlanExecution {
       }
       await fs.promises.mkdir(destination, { recursive: true });
       if (await fileIdentityAsync(plan.sourcePath) !== boundSource.identity) throw new Error('导出期间原片发生变化，未发布结果');
+      if (compressionOnly) {
+        const sourceBytes = (await fs.promises.stat(plan.sourcePath)).size;
+        const outputBytes = (await fs.promises.stat(finalFiles[0])).size;
+        if (signal?.aborted) throw abortError();
+        if (outputBytes >= sourceBytes) {
+          const difference = outputBytes === sourceBytes ? '与原片一样大' : `比原片大 ${(100 * (outputBytes / sourceBytes - 1)).toFixed(2)}%`;
+          const skipReason = `已跳过：压缩后${difference}（${outputBytes.toLocaleString()} 字节，原片 ${sourceBytes.toLocaleString()} 字节），已保留原片。`;
+          return { success: true, skipReason, outputPath: '', outputPaths: [], resolvedEncoder: encoder };
+        }
+      }
       const timestamp = formatTaskTimestamp();
       for (let attempt = 0; attempt < 10; attempt++) {
         if (signal?.aborted) throw new Error('操作已取消');

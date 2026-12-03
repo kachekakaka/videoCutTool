@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import { MediaMetadata, RetentionDecision, PlanRecord, CompressConfig, SpatialCropBox, SpatialMaskItem, OutputMode } from '../../shared/types';
-import { COMPRESS_PRESETS } from '../../shared/compressPresets';
+import { COMPRESS_PRESETS, formatCompressQuality } from '../../shared/compressPresets';
 import { CompressionSettings } from './CompressionSettings';
 import { VideoCompareView, PreviewSample } from './VideoCompareView';
 import { VideoPlayer, VideoPlayerRef, formatTimecode } from './VideoPlayer';
@@ -279,7 +279,6 @@ export const CutterPage: React.FC<CutterPageProps> = ({
     return draft?.compress ? { ...draft.compress } : {
       enabled: false,
       preset: 'balanced',
-      crf: 22,
       hardwareAcceleration: true,
     };
   }, [draft, draftVersion]);
@@ -302,7 +301,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
   const currentMasks = effectiveSpatial?.masks || [];
   const hasSpatialActive = Boolean(draft?.hasSpatialConfig(metadata ? { width: metadata.width, height: metadata.height } : undefined));
   useEffect(() => { onSpatialActiveChange(hasSpatialActive); }, [hasSpatialActive, onSpatialActiveChange]);
-  const exportCompressConfig: CompressConfig = hasSpatialActive && !isCompressMode ? { enabled: true, preset: 'balanced', crf: 22 } : currentCompressConfig;
+  const exportCompressConfig: CompressConfig = hasSpatialActive && !isCompressMode ? { enabled: true, preset: 'balanced' } : currentCompressConfig;
   const outputPolicyKey = JSON.stringify([exportCompressConfig.enabled, exportCompressConfig.preset, isPreciseMode, appConfig.ffprobePath]);
   useEffect(() => { setCropRatio(currentCropBox?.ratio ?? 'free'); setIsCropLocked(currentCropBox?.locked ?? false); }, [draft, draftVersion, targetSegmentId]);
 
@@ -845,7 +844,6 @@ export const CutterPage: React.FC<CutterPageProps> = ({
         d.compress = d.compress || {
           enabled: true,
           preset: 'balanced',
-          crf: 22,
           hardwareAcceleration: true,
         };
         d.compress.enabled = true;
@@ -861,7 +859,6 @@ export const CutterPage: React.FC<CutterPageProps> = ({
         d.compress = {
           enabled: true,
           preset: 'balanced',
-          crf: 22,
           hardwareAcceleration: true,
         };
       }
@@ -2150,7 +2147,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
                   <span>导出模式:</span>
                   <span className={isCompressMode ? 'text-purple-300 font-bold' : 'text-cyan-300 font-bold'}>
                     {isPreciseMode ? '精确导出（视频与音频重新编码）' : isCompressMode
-                      ? `📦 智能降码 (${currentCompressConfig.preset === 'custom' ? '自定义' : COMPRESS_PRESETS[currentCompressConfig.preset]?.title || '降码'} CRF ${currentCompressConfig.crf ?? 22})`
+                      ? `📦 智能降码 (${currentCompressConfig.preset === 'custom' ? '自定义' : COMPRESS_PRESETS[currentCompressConfig.preset]?.title || '降码'} · ${formatCompressQuality(currentCompressConfig)})`
                       : '⚡ 快速无损（边界可能扩出）'}
                   </span>
                 </div>

@@ -6,7 +6,7 @@
 import { CompressConfig, CompressPresetId, MediaStreamInfo } from './types';
 
 export interface CompressPresetMetadata {
-  id: CompressPresetId;
+  id: Exclude<CompressPresetId, 'custom'>;
   title: string;
   summary: string;
   defaultCrf: number;
@@ -16,19 +16,19 @@ export const COMPRESS_PRESETS: Record<Exclude<CompressPresetId, 'custom'>, Compr
   high_quality: {
     id: 'high_quality',
     title: '高画质',
-    summary: 'libx264 CRF18 / NVENC CQ19，保留原生分辨率',
+    summary: 'CPU H.264 CRF18 / NVIDIA H.265 CQ26',
     defaultCrf: 18,
   },
   balanced: {
     id: 'balanced',
     title: '均衡',
-    summary: 'libx264 CRF22 / NVENC CQ23，日常最推荐减负档',
+    summary: 'CPU H.264 CRF22 / NVIDIA H.265 CQ28，适合日常使用',
     defaultCrf: 22,
   },
   high_compression: {
     id: 'high_compression',
     title: '高压缩',
-    summary: 'H.265 (HEVC) CRF24 / NVENC CQ26，体积极限缩减',
+    summary: 'CPU H.265 CRF24 / NVIDIA H.265 CQ30，优先节省空间',
     defaultCrf: 24,
   },
   scale_1080p: {
@@ -38,6 +38,47 @@ export const COMPRESS_PRESETS: Record<Exclude<CompressPresetId, 'custom'>, Compr
     defaultCrf: 18,
   },
 };
+
+export function selectCompressPreset(config: CompressConfig, preset: CompressPresetMetadata): CompressConfig {
+  return {
+    ...config,
+    enabled: true,
+    preset: preset.id,
+    targetSizePercent: undefined,
+    crf: preset.id === 'scale_1080p' ? preset.defaultCrf : undefined,
+    maxHeight: preset.id === 'scale_1080p' ? 1080 : undefined,
+  };
+}
+
+type Encoder = 'cpu' | 'nvenc' | 'qsv';
+
+const nvencHevcQuality = { high_quality: 26, balanced: 28, high_compression: 30 } as const;
+
+function isNvencHevcPreset(preset: CompressPresetId): preset is keyof typeof nvencHevcQuality {
+  return preset === 'high_quality' || preset === 'balanced' || preset === 'high_compression';
+}
+
+export function compressVideoCodec(preset: CompressPresetId, encoder: Encoder) {
+  return preset === 'high_compression' || (encoder === 'nvenc' && isNvencHevcPreset(preset)) ? 'hevc' : 'h264';
+}
+
+function compressQuality(config: CompressConfig, encoder: Encoder): number {
+  if (encoder === 'nvenc' && isNvencHevcPreset(config.preset)) return nvencHevcQuality[config.preset];
+  if (config.crf !== undefined && Number.isFinite(config.crf)) return config.crf;
+  const preset = config.preset;
+  if (encoder === 'cpu') return preset === 'custom' ? 22 : COMPRESS_PRESETS[preset].defaultCrf;
+  if (preset === 'high_quality' || preset === 'scale_1080p') return encoder === 'nvenc' ? 19 : 18;
+  if (preset === 'balanced') return encoder === 'nvenc' ? 23 : 22;
+  return 26;
+}
+
+export function formatCompressQuality(config: CompressConfig, resolvedEncoder?: Encoder): string {
+  if (config.targetSizePercent !== undefined) return `目标约为原片的 ${config.targetSizePercent}%`;
+  const encoder = resolvedEncoder ?? (config.hardwareAcceleration === false ? 'cpu' : config.encoder);
+  if (!encoder || encoder === 'auto') return config.crf === undefined ? '按编码器预设' : `画质值 ${config.crf}`;
+  const label = { cpu: 'CRF', nvenc: 'CQ', qsv: '全局质量' }[encoder];
+  return `${label} ${compressQuality(config, encoder)}`;
+}
 
 /**
  * 拼装 FFmpeg 降码参数
@@ -50,6 +91,7 @@ export function buildCompressArgs(
   resolvedEncoder: 'cpu' | 'nvenc' | 'qsv' = 'cpu',
   options: {
     streams?: MediaStreamInfo[];
+    targetVideoBitRate?: number;
     stripCover?: boolean;
     videoOnly?: boolean;
     startSeconds?: string;
@@ -70,32 +112,32 @@ export function buildCompressArgs(
   args.push('-c', 'copy');
 
   const preset = config.preset;
-  const isHevc = preset === 'high_compression';
+  const isHevc = compressVideoCodec(preset, resolvedEncoder) === 'hevc';
 
-  // 1. 确定 CRF / CQ
-  let crf = config.crf;
-  if (crf === undefined || isNaN(crf)) {
-    if (preset === 'custom') {
-      crf = 22;
-    } else {
-      crf = COMPRESS_PRESETS[preset].defaultCrf;
+  let rateArgs: string[];
+  if (config.targetSizePercent !== undefined) {
+    if (!options.targetVideoBitRate || options.targetVideoBitRate < 1) throw new Error('目标体积缺少有效的视频码率');
+    rateArgs = ['-b:v', String(options.targetVideoBitRate)];
+    if (resolvedEncoder === 'nvenc') {
+      rateArgs.push('-rc', 'vbr', '-maxrate:v', String(options.targetVideoBitRate), '-bufsize:v', String(options.targetVideoBitRate * 2));
     }
+  } else {
+    const option = { cpu: '-crf', nvenc: '-cq', qsv: '-global_quality' }[resolvedEncoder];
+    rateArgs = [option, String(compressQuality(config, resolvedEncoder))];
   }
 
   // 2. 视频编码器与画质参数
   if (resolvedEncoder === 'nvenc') {
     const encoder = isHevc ? 'hevc_nvenc' : 'h264_nvenc';
-    const cq = preset === 'high_quality' || preset === 'scale_1080p' ? 19 : preset === 'balanced' ? 23 : 26;
-    args.push('-c:v', encoder, '-cq', String(config.crf ?? cq), '-preset', 'p5');
+    args.push('-c:v', encoder, ...rateArgs, '-preset', 'p5');
   } else if (resolvedEncoder === 'qsv') {
     const encoder = isHevc ? 'hevc_qsv' : 'h264_qsv';
-    const globalQuality = preset === 'high_quality' || preset === 'scale_1080p' ? '18' : preset === 'balanced' ? '22' : '26';
-    args.push('-c:v', encoder, '-global_quality', String(config.crf ?? globalQuality));
+    args.push('-c:v', encoder, ...rateArgs);
   } else {
     // 默认 CPU 软解软编
     const encoder = isHevc ? 'libx265' : 'libx264';
     const presetSpeed = preset === 'balanced' ? 'medium' : 'slow';
-    args.push('-c:v', encoder, '-crf', String(crf), '-preset', presetSpeed);
+    args.push('-c:v', encoder, ...rateArgs, '-preset', presetSpeed);
   }
 
   // 3. 分辨率限高/缩放与空间滤镜串联

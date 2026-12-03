@@ -1,5 +1,6 @@
 import path from 'path';
 import { CompressConfig, ExportFormats, MediaStreamInfo } from '../../shared/types';
+import { compressVideoCodec } from '../../shared/compressPresets';
 
 export const retainedStreams = (streams: MediaStreamInfo[], stripCover = true) => stripCover
   ? streams.filter(stream => (stream.type === 'video' && !stream.attachedPicture) || stream.type === 'audio')
@@ -26,13 +27,13 @@ export function resolveNormalizationExtension(streams: MediaStreamInfo[]): strin
   if (fitsMkv(streams)) return '.mkv';
   throw new Error('素材缺少展示时间戳，所选流没有可无损整理的容器');
 }
-export function resolveFormats(source: string, streams: MediaStreamInfo[], compress?: CompressConfig, stripCover = true): ExportFormats {
+export function resolveFormats(source: string, streams: MediaStreamInfo[], compress?: CompressConfig, stripCover = true, encoder: 'cpu' | 'nvenc' | 'qsv' = 'cpu'): ExportFormats {
   const original = retainedStreams(streams, stripCover);
   const sourceExtension = path.extname(source).toLowerCase() || '.mkv';
   const intermediateExtension = fitsSource(sourceExtension, original) ? sourceExtension : fitsMkv(original) ? '.mkv' : null;
   if (!intermediateExtension) throw new Error('所选原始流没有可无损承载的中间容器，请检查附加流或素材格式');
   if (!compress?.enabled) return { intermediateExtension, outputExtension: intermediateExtension };
-  const finalStreams = original.map(stream => stream.type === 'video' && !stream.attachedPicture ? { ...stream, codec: compress.preset === 'high_compression' ? 'hevc' : 'h264' } : stream);
+  const finalStreams = original.map(stream => stream.type === 'video' && !stream.attachedPicture ? { ...stream, codec: compressVideoCodec(compress.preset, encoder) } : stream);
   const outputExtension = fitsMp4(finalStreams) ? '.mp4' : fitsMkv(finalStreams) ? '.mkv' : null;
   if (!outputExtension) throw new Error('所选视频、音轨或附加流没有兼容的压缩输出容器；请启用首帧封面选项剥离附加流，或使用无损导出');
   return { intermediateExtension, outputExtension };

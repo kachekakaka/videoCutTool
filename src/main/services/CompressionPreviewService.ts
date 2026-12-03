@@ -3,7 +3,7 @@ import path from 'path';
 import { randomUUID } from 'crypto';
 import { CompressConfig, PreviewSample } from '../../shared/types';
 import { buildCompressArgs } from '../../shared/compressPresets';
-import { abortError, fileIdentity, MediaLimiter, probeFile, resolveTool, runMediaTool } from './MediaTools';
+import { abortError, fileIdentity, MediaLimiter, probeFile, resolveTool, runMediaTool, targetVideoBitRate } from './MediaTools';
 import { cacheKey, CacheUse, mediaUrl, PreviewCache } from './PreviewCache';
 import { CacheMaintenanceService } from './CacheMaintenanceService';
 
@@ -38,12 +38,14 @@ export class CompressionPreviewService {
     try {
       const info = await this.limiter.run(() => probeFile(video, this.ffprobePath, signal), signal);
       const encoder = await this.limiter.run(() => this.encoder(config, signal), signal);
+      const targetRate = config.targetSizePercent === undefined ? undefined
+        : await this.limiter.run(() => targetVideoBitRate(video, info, config.targetSizePercent!, this.ffprobePath, signal), signal);
       if (signal.aborted) throw abortError();
       const targets = [...new Set(timestamps)].filter(value => Number.isFinite(value) && value >= 0 && value < info.durationMs).slice(0, 5);
       if (!targets.length) throw new Error('没有有效的抽样时间点');
       const results = await Promise.allSettled(targets.map((time, index) => this.limiter.run(async () => {
         const originalUse = await this.cache.acquire(cacheKey([identity, time, 'original-png-v1'])); uses.push(originalUse);
-        const compressedUse = await this.cache.acquire(cacheKey([identity, time, config, encoder, this.ffmpegPath, 'window-png-v1'])); uses.push(compressedUse);
+        const compressedUse = await this.cache.acquire(cacheKey([identity, time, config, encoder, this.ffmpegPath, 'window-png-v2'])); uses.push(compressedUse);
         const original = originalUse.file, compressed = compressedUse.file;
         const run = (args: string[]) => this.cache.maintenance.task(directory, () => runMediaTool(this.ffmpegPath, args, { signal, timeoutMs: 120000 }));
         if (originalUse.fresh) {
@@ -53,7 +55,7 @@ export class CompressionPreviewService {
         if (compressedUse.fresh) {
           const start = Math.max(0, time / 1000 - 1), duration = Math.min(2.5, info.durationMs / 1000 - start);
           const encoded = path.join(directory, `window_${index}.mp4`), temporary = path.join(directory, `compressed_${index}.png`);
-          await run(buildCompressArgs(video, encoded, config, encoder, { streams: info.streams.filter(stream => stream.index === info.videoIndex), videoOnly: true, startSeconds: start.toFixed(6), durationSeconds: duration.toFixed(6) }));
+          await run(buildCompressArgs(video, encoded, config, encoder, { streams: info.streams.filter(stream => stream.index === info.videoIndex), videoOnly: true, targetVideoBitRate: targetRate, startSeconds: start.toFixed(6), durationSeconds: duration.toFixed(6) }));
           await run(['-n', '-ss', (time / 1000 - start).toFixed(6), '-i', encoded, '-frames:v', '1', '-c:v', 'png', temporary]); await this.cache.publish(compressedUse, temporary);
         }
         return { index, timestampMs: time, originalBase64: '', compressedBase64: '', originalUrl: mediaUrl(original), compressedUrl: mediaUrl(compressed), originalSizeBytes: (await fs.promises.stat(original)).size, compressedSizeBytes: (await fs.promises.stat(compressed)).size, resolvedEncoder: encoder };

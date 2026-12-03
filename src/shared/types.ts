@@ -67,6 +67,7 @@ export interface MediaStreamInfo {
   index: number;
   type: string;
   codec: string;
+  bitRate?: number;
   language?: string;
   attachedPicture: boolean;
   default: boolean;
@@ -89,6 +90,7 @@ export interface CompressConfig {
   enabled: boolean;
   preset: CompressPresetId;
   crf?: number;         // 18 ~ 35 (默认 22)
+  targetSizePercent?: number;
   maxHeight?: number;   // 分辨率限制 (如 1080, 720)
   encoder?: 'auto' | 'cpu' | 'nvenc' | 'qsv';
   hardwareAcceleration?: boolean; // 硬件加速开关 (默认 true)
@@ -172,6 +174,7 @@ interface PlanRecordFields {
   segmentSpatialOverrides?: Record<string, SpatialConfig>;
   error?: string;
   outputPaths?: string[];
+  skipReason?: string;
   resolvedEncoder?: 'cpu' | 'nvenc' | 'qsv';
 }
 
@@ -214,6 +217,7 @@ export interface SelectedVideo { path: string; error?: string }
 
 export interface CutResult {
   success: boolean;
+  skipReason?: string;
   outputPath: string;
   durationMs?: number;
   error?: string;

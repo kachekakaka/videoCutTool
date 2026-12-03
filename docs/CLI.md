@@ -1,6 +1,6 @@
 # 命令行压缩与无损剪切
 
-Windows x64 便携包根目录的 `VideoCutTool-cli.exe` 提供无窗口处理入口。保留旁边完整的 `app/`，无需另装 Node.js。每次调用处理一个原片、生成一个成品，并等待收尾结束。桌面入口仍为 `VideoCutTool.exe`。
+Windows x64 便携包根目录的 `VideoCutTool-cli.exe` 提供无窗口处理入口。保留旁边完整的 `app/`，无需另装 Node.js。每次调用处理一个原片并等待收尾结束。桌面入口仍为 `VideoCutTool.exe`。
 
 ## 使用
 
@@ -21,6 +21,8 @@ Windows x64 便携包根目录的 `VideoCutTool-cli.exe` 提供无窗口处理�
 默认沿用当前导出的封面去除策略；`--keep-cover` 请求保留。流与容器不兼容时明确失败。未知选项、缺值、除 `--range` 外的重复选项均报错。帮助和版本输出普通文本，不创建业务数据和运行目录。
 
 ## 调用结果
+
+整片压缩可传 `--target-percent 60`，按原片大小的 60% 估算目标体积。取值为 1 到 100 的整数，与 `--crf` 互斥。整片压缩完成后，文件等大或变大时保留原片，返回 `ok:true`、`status:"skipped"`、空的 `outputPaths` 和具体的 `skipReason`，退出码为 0。
 
 业务命令的 stdout 仅一行 UTF-8 JSON；进度与诊断写 stderr。请同时读取两个标准流，并等待进程退出，核对退出码。不要把“进程启动成功”视为任务成功，也不要只凭目标文件存在判断任务完成。
 

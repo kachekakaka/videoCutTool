@@ -12,7 +12,8 @@ export interface ProcessingResult {
   ok: boolean;
   taskId?: string;
   operation?: ProcessingRequest['operation'];
-  status: 'completed' | 'failed' | 'cancelled';
+  status: 'completed' | 'skipped' | 'failed' | 'cancelled';
+  skipReason?: string;
   outputPaths: string[];
   resolvedEncoder?: 'cpu' | 'nvenc' | 'qsv';
   warnings?: string[];

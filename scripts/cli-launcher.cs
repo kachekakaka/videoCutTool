@@ -79,7 +79,12 @@ internal static class CliLauncher {
     static int ExpectedCode(Dictionary<string, object> result) {
         if (!(result["ok"] is bool) || !(result["status"] is string) || !(result["outputPaths"] is object[])) throw new Exception("回执字段无效");
         bool ok = (bool)result["ok"]; string status = (string)result["status"];
-        if (ok) { if (status != "completed" || ((object[])result["outputPaths"]).Length != 1) throw new Exception("成功回执缺少完整产物"); return 0; }
+        if (ok) {
+            int count = ((object[])result["outputPaths"]).Length;
+            if (status == "completed" && count == 1) return 0;
+            if (status == "skipped" && operation == "compress" && count == 0 && result.ContainsKey("skipReason") && !String.IsNullOrWhiteSpace(result["skipReason"] as string)) return 0;
+            throw new Exception("成功回执的状态、产物数量或跳过原因无效");
+        }
         var error = result["error"] as Dictionary<string, object>;
         if (error == null || !(error["code"] is string) || !(error["message"] is string)) throw new Exception("错误回执无效");
         string code = (string)error["code"];

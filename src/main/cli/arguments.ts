@@ -5,7 +5,7 @@ import type { CompressConfig } from '../../shared/types';
 
 export const helpText = `VideoCutTool-cli compress --input <绝对路径> --output <完整文件路径> --data-dir <CLI 专用目录>
   [--preset balanced|high_quality|high_compression|scale_1080p|custom]
-  [--encoder auto|cpu|nvenc|qsv] [--crf 0..51 --max-height 2..16384（仅 custom）] [--keep-cover]
+  [--encoder auto|cpu|nvenc|qsv] [--target-percent 1..100] [--crf 0..51 --max-height 2..16384（仅 custom）] [--keep-cover]
 VideoCutTool-cli cut --input <绝对路径> --output <完整文件路径> --data-dir <CLI 专用目录>
   --range <起点毫秒:终点毫秒> [--range ...] [--keep-cover]
 VideoCutTool-cli --help | --version
@@ -19,7 +19,7 @@ export function parseArguments(args: string[]): CliArguments {
   const operation = args[0];
   if (operation !== 'compress' && operation !== 'cut') return invalid('请指定 compress 或 cut；用 --help 查看用法');
   const values = new Map<string, string>(); const ranges: ProcessingRequest['ranges'] = [];
-  const allowed = new Set(['--input', '--output', '--data-dir', '--keep-cover', ...(operation === 'cut' ? ['--range'] : ['--preset', '--crf', '--max-height', '--encoder'])]);
+  const allowed = new Set(['--input', '--output', '--data-dir', '--keep-cover', ...(operation === 'cut' ? ['--range'] : ['--preset', '--crf', '--max-height', '--encoder', '--target-percent'])]);
   for (let i = 1; i < args.length; i++) {
     const key = args[i];
     if (!allowed.has(key)) return invalid(`未知选项：${key}`);
@@ -43,7 +43,8 @@ export function parseArguments(args: string[]): CliArguments {
     const preset = values.get('--preset') || 'balanced';
     if (preset !== 'custom' && (values.has('--crf') || values.has('--max-height'))) return invalid('--crf 和 --max-height 只允许用于 custom 预设');
     compress = { enabled: true, preset: preset as CompressConfig['preset'], encoder: (values.get('--encoder') || 'auto') as CompressConfig['encoder'] };
-    for (const [key, field] of [['--crf', 'crf'], ['--max-height', 'maxHeight']] as const) {
+    if (values.has('--target-percent') && values.has('--crf')) return invalid('目标体积与指定画质不能同时使用');
+    for (const [key, field] of [['--crf', 'crf'], ['--max-height', 'maxHeight'], ['--target-percent', 'targetSizePercent']] as const) {
       if (values.has(key)) { if (!/^\d+(\.\d+)?$/.test(values.get(key)!)) return invalid(`${key} 必须为数值`); compress[field] = Number(values.get(key)); }
     }
     try { validateCompress(compress); } catch (error) { return invalid(String(error)); }

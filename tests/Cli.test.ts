@@ -19,6 +19,8 @@ describe('CLI 参数和数据目录', () => {
     ['compress', ...common, '--encoder'], ['compress', ...common, '--crf', '24'],
     ['compress', ...common, '--preset', 'custom', '--crf', '52'], ['compress', ...common, '--preset', 'custom', '--max-height', '1'],
     ['compress', ...common, '--encoder', 'invalid'], ['cut', ...common],
+    ['compress', ...common, '--target-percent', '0'], ['compress', ...common, '--target-percent', '101'],
+    ['compress', ...common, '--preset', 'custom', '--crf', '28', '--target-percent', '60'],
     ['cut', ...common, '--range', '10:10'], ['cut', ...common, '--range', '-1:10'],
     ['cut', ...common, '--range', '0:10', '--range', '9:20'], ['cut', ...common, '--range', '0:1.5'],
     ['cut', ...common, '--range', '0:10', '--preset', 'balanced'], ['--help', ...common],

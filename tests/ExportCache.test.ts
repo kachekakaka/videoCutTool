@@ -168,6 +168,24 @@ async function queuedFixture(compressionOnly = false) {
 }
 
 describe('导出原片版本贯穿准备与发布', () => {
+  it.each([0, 16])('整片成品增加 %s 字节时保留原片，保存跳过原因', async extra => {
+    const f = await queuedFixture(true);
+    const source = await fs.promises.readFile(f.source);
+    f.run.mockImplementation(async (_tool, args) => {
+      const output = args.at(-1)!;
+      await f.maintenance.allowTaskFile(path.dirname(output), output);
+      await fs.promises.writeFile(output, Buffer.alloc(source.length + extra));
+      return '';
+    });
+    try {
+      const record = await f.submit();
+      expect(record).toMatchObject({ status: 'completed', outputPath: null, outputPaths: [] });
+      expect(record.skipReason).toContain(extra ? '比原片大' : '与原片一样大');
+      expect(await fs.promises.readFile(f.source)).toEqual(source);
+      expect(await fs.promises.readdir(resolveOutputDirectory(f.source, true))).toEqual(['videoCutTool_tmp']);
+    } finally { await f.close(); }
+  });
+
   it.each([
     ['completed', 'single', false], ['completed', 'all', false],
     ['failed', 'single', false], ['failed', 'all', false], ['failed', 'all', true],
