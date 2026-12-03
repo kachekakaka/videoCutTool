@@ -53,7 +53,7 @@ export async function exportPreciseFile(options: {
 }): Promise<string> {
   const { plan, filePlan, fileIndex, info, streams, directory, ffprobe, signal, run } = options;
   const videos = streams.filter(stream => stream.type === 'video' && !stream.attachedPicture);
-  if (videos.length !== 1 || streams.some(stream => !['video', 'audio'].includes(stream.type) || stream.attachedPicture)) throw new Error('精确导出支持一路视频及全部音轨；请剥离封面，含字幕或附加流的素材请使用快速无损导出');
+  if (videos.length !== 1 || streams.some(stream => !['video', 'audio'].includes(stream.type) || stream.attachedPicture)) throw new Error('精确导出需要一路动态视频，可有多路音轨。若需剥离封面、字幕或附件，请勾选“仅留音视频”。需要保留这些轨道时请选择兼容的无损导出。');
   const audio = preciseAudioDefaults(streams);
   const size = { width: info.width, height: info.height };
   const target = spatialOutputSize(size, filePlan.spatialSegments[0]?.spatialConfig);

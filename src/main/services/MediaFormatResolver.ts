@@ -35,6 +35,6 @@ export function resolveFormats(source: string, streams: MediaStreamInfo[], compr
   if (!compress?.enabled) return { intermediateExtension, outputExtension: intermediateExtension };
   const finalStreams = original.map(stream => stream.type === 'video' && !stream.attachedPicture ? { ...stream, codec: compressVideoCodec(compress.preset, encoder) } : stream);
   const outputExtension = fitsMp4(finalStreams) ? '.mp4' : fitsMkv(finalStreams) ? '.mkv' : null;
-  if (!outputExtension) throw new Error('所选视频、音轨或附加流没有兼容的压缩输出容器；请启用首帧封面选项剥离附加流，或使用无损导出');
+  if (!outputExtension) throw new Error('所选轨道没有兼容的压缩输出容器。可尝试快速无损导出，或在允许舍弃封面、字幕和附件时选择“仅留音视频”。');
   return { intermediateExtension, outputExtension };
 }

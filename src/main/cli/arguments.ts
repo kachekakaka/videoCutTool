@@ -9,6 +9,8 @@ export const helpText = `VideoCutTool-cli compress --input <绝对路径> --outp
 VideoCutTool-cli cut --input <绝对路径> --output <完整文件路径> --data-dir <CLI 专用目录>
   --range <起点毫秒:终点毫秒> [--range ...] [--keep-cover]
 VideoCutTool-cli --help | --version
+默认仅保留动态视频与全部音轨，剥离封面、字幕和附件。--keep-cover 请求保留全部轨道。
+--target-percent 估算目标体积，与 --crf 互斥。整片压缩结果等大或更大时返回 skipped，保留原片。
 无损剪切保全关键帧内容，实际起点可能提前、片尾可能扩出；多个区间可能因扩展重叠。
 不覆盖已有文件。stdout 为唯一最终 JSON，进度和诊断在 stderr。Ctrl+C 取消并等待收尾。`;
 

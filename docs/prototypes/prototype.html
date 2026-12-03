@@ -185,6 +185,8 @@
     }
 
     /* 通用按钮 */
+    [hidden] { display: none !important; }
+
     .btn {
       display: inline-flex;
       align-items: center;
@@ -765,6 +767,7 @@
 
     .filter-tabs {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 8px;
     }
@@ -793,6 +796,7 @@
       border-radius: 14px;
       padding: 18px 22px;
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 20px;
@@ -866,6 +870,7 @@
 
     .plan-actions {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 8px;
     }
@@ -2053,6 +2058,7 @@
 
     .v2-dock-controls {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 12px;
     }
@@ -2388,10 +2394,11 @@
             </div>
 
             <!-- 微型边界提示气泡 -->
-            <div style="display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 6px; background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.25); color: #7dd3fc; font-size: 11px; cursor: help;" title="快速无损边界提示：按当前关键帧估算，各保留段起点最多提前 1.55 秒（覆盖所有保留段的最大值）；片尾可能扩出。需精准请选精确导出。">
-              <span>最多提前 ~1.55s ⓘ</span>
+            <div id="v2-keyframe-hint" style="align-items: center; gap: 4px; padding: 2px 6px; border-radius: 6px; background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.25); color: #7dd3fc; font-size: 11px; cursor: help;" title="起点可能提前，片尾可能扩出。多留多久取决于素材的关键帧。">
+              <span>关键帧保全 ⓘ</span>
             </div>
 
+            <button type="button" id="v2-compress-settings" class="v2-btn-secondary" hidden onclick="protoToggleSettings()">压缩参数</button>
             <button type="button" class="v2-btn-secondary" style="padding: 4px 10px; font-size: 12px; border-radius: 6px;" onclick="v2SavePlan()">存为方案</button>
             <button type="button" class="v2-btn-primary" style="padding: 4px 12px; font-size: 12px; border-radius: 6px;" id="v2-btn-execute" onclick="v2Execute()">立即剪辑</button>
           </div>
@@ -2597,11 +2604,14 @@
           <div id="batch-file-list"></div><button id="batch-return" class="btn" style="display:none" onclick="batchEdit=null;renderBatch()">返回批量创建</button>
         </section>
         <section style="padding:20px;background:#161b22;border:1px solid var(--border);border-radius:16px;display:flex;flex-direction:column;gap:16px">
-          <strong>压缩参数</strong><select id="batch-preset" class="form-input" onchange="batchSettings().preset=this.value;batchSettings().crf=({high_quality:18,balanced:22,high_compression:24,scale_1080p:18})[this.value];batchSettings().height=this.value==='scale_1080p'?1080:0;renderBatch()"><option value="high_quality">高画质</option><option value="balanced">均衡</option><option value="high_compression">高压缩</option><option value="scale_1080p">降至 1080p</option><option value="custom">自定义</option></select>
-          <label>画质参数 <input id="batch-crf" type="range" min="18" max="35" oninput="batchSettings().crf=Number(this.value);batchSettings().preset='custom';document.getElementById('batch-preset').value='custom'" /></label>
+          <label for="batch-preset"><strong>压缩参数</strong></label>
+          <select id="batch-preset" class="form-input" onchange="selectBatchPreset(this.value)"><option value="high_quality">高画质</option><option value="balanced">均衡</option><option value="high_compression">高压缩</option><option value="scale_1080p">降至 1080p</option><option value="custom">自定义</option><option value="target" disabled>按目标体积</option></select>
+          <label><input id="batch-use-target" type="checkbox" onchange="setPrototypeTarget('batch', this.checked ? 60 : undefined)" /> 按原片百分比设目标体积</label>
+          <label id="batch-target-label" hidden>目标约为原片的 <output id="batch-percent"></output>% <input id="batch-target" aria-label="目标体积百分比" type="range" min="1" max="100" oninput="setPrototypeTarget('batch', Number(this.value))" /></label>
+          <label id="batch-quality-label">画质参数 <input id="batch-crf" type="range" min="18" max="35" oninput="batchSettings().crf=Number(this.value);batchSettings().preset='custom';document.getElementById('batch-preset').value='custom'" /></label>
           <select id="batch-height" class="form-input" onchange="batchSettings().height=Number(this.value)"><option value="0">原分辨率</option><option value="1080">限高 1080p</option><option value="720">限高 720p</option></select>
           <label><input id="batch-gpu" type="checkbox" onchange="batchSettings().gpu=this.checked" /> 优先启用 GPU 硬件加速</label>
-          <p style="font-size:12px;color:var(--text-dim)">输出到各原视频所在目录下的「压缩」文件夹，不按方案分目录。</p>
+          <p style="font-size:12px;color:var(--text-dim)">压缩后比原片小才写入原视频旁的「压缩」文件夹。等大或更大时显示“已跳过”。</p>
           <button id="batch-save" class="btn btn-primary" onclick="saveBatchPlans()">保存方案</button><p style="color:var(--text-dim);font-size:12px">保留原始音轨。时长待确认也可保存，执行时检查视频，不立即压缩。</p>
         </section>
       </div>
@@ -2612,15 +2622,16 @@
       <div class="plans-container">
         <div class="plans-toolbar">
           <div class="filter-tabs">
-            <button class="filter-btn active" onclick="filterPlans('all', this)">全部方案 (<span id="count-all">2</span>)</button>
+            <button class="filter-btn active" onclick="filterPlans('all', this)">全部方案 (<span id="count-all">3</span>)</button>
             <button class="filter-btn" onclick="filterPlans('ready', this)">⏳ 待执行 (<span id="count-ready">1</span>)</button>
             <button class="filter-btn" onclick="filterPlans('queued', this)">排队中 (<span id="count-queued">0</span>)</button>
             <button class="filter-btn" onclick="filterPlans('processing', this)">处理中</button>
             <button class="filter-btn" onclick="filterPlans('failed', this)">失败</button>
-            <button class="filter-btn" onclick="filterPlans('completed', this)">✔ 已完成剪辑 (<span id="count-completed">1</span>)</button>
+            <button class="filter-btn" onclick="filterPlans('completed', this)">✔ 已完成 (<span id="count-completed">2</span>)</button>
           </div>
-          <div style="display: flex; gap: 10px;">
-            <button class="btn" id="prototype-pause" onclick="prototypePaused = !prototypePaused; renderPlansList(); drainPrototypeQueue()">当前任务完成后暂停</button>
+          <div style="display: flex; flex-wrap: wrap; gap: 10px;">
+            <button class="btn" id="prototype-pause" onclick="togglePrototypePause()">当前任务完成后暂停</button>
+            <button class="btn btn-danger" id="prototype-stop-all" onclick="stopPrototypePlans()">全部停止</button>
             <button class="btn" onclick="switchTab('cutter')">+ 新建打标方案</button>
             <button class="btn btn-primary" onclick="batchExecutePlans()">🚀 批量执行待办方案</button>
           </div>
@@ -2664,7 +2675,7 @@
         <div class="setting-item">
           <div class="setting-text">
             <h4>配置与方案保存在选定的数据目录</h4>
-            <p>程序目录的 workspace.json 记录数据位置；实际 config.json 与方案保存在数据目录。尚未绑定数据目录时先完成初始化。</p>
+            <p>首次打开桌面应用时选择数据目录。实际配置和方案保存在这里，绑定外部目录时会在程序旁生成 workspace.json。</p>
           </div>
           <div class="setting-control">
             <button class="btn" onclick="openConfigModal()">查看保存位置示意</button>
@@ -2682,7 +2693,7 @@
 
         <div class="setting-item">
           <div class="setting-text">
-            <h4>关键帧“绝不多删”安全对齐</h4>
+            <h4>保全所选片段</h4>
             <p>快速无损与智能降码按关键帧保全内容，可能带入所选范围外的画面。精确导出按显示帧边界重新编码，耗时更长、非严格无损。</p>
           </div>
           <div class="setting-control">
@@ -2701,11 +2712,11 @@
           <span style="color: #bc8cff; font-family: monospace;">视口坐标隔离 · 放大防丢把手 · 跨Tab状态保活</span>
         </div>
         <!-- 顶部预设卡片行 -->
-        <div id="proto-compress-panel" role="dialog" aria-label="智能降码预设与画质微调" style="display: none; position: fixed; bottom: 100px; right: 28px; z-index: 50; width: min(560px, calc(100vw - 40px)); max-height: calc(100vh - 140px); overflow-y: auto; grid-template-columns: repeat(2, 1fr); gap: 14px; padding: 16px; background: #161a24; border: 1px solid var(--border-subtle); border-radius: 14px; box-shadow: 0 18px 60px #000b;">
-          <div class="compress-card active" onclick="selectPreset('balanced', this)" style="background: var(--bg-card); border: 1px solid var(--accent-blue); border-radius: 12px; padding: 14px; cursor: pointer; transition: all 0.2s;">
+        <div id="proto-compress-panel" role="dialog" aria-label="智能降码压缩参数" style="display: none; position: fixed; bottom: 100px; right: 28px; z-index: 50; width: min(560px, calc(100vw - 40px)); max-height: calc(100vh - 140px); overflow-y: auto; grid-template-columns: repeat(2, 1fr); gap: 14px; padding: 16px; background: #161a24; border: 1px solid var(--border-subtle); border-radius: 14px; box-shadow: 0 18px 60px #000b;">
+          <div class="compress-card active" data-preset="balanced" onclick="selectPreset(this.dataset.preset)" style="background: var(--bg-card); border: 1px solid var(--accent-blue); border-radius: 12px; padding: 14px; cursor: pointer; transition: all 0.2s;">
             <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;">
               <span style="font-size: 13px; font-weight: 700; color: #fff;">均衡 (推荐日常)</span>
-              <span style="font-size: 11px; padding: 2px 6px; border-radius: 6px; background: rgba(88, 166, 255, 0.2); color: #58a6ff; font-family: monospace;">CRF 22</span>
+              <span style="font-size: 11px; padding: 2px 6px; border-radius: 6px; background: rgba(88, 166, 255, 0.2); color: #58a6ff; font-family: monospace;">CPU · CRF 22</span>
             </div>
             <p style="font-size: 11.5px; color: var(--text-muted); line-height: 1.4; margin-bottom: 10px;">兼顾画面细节和体积，全部音轨保持流复制</p>
             <div style="display: flex; justify-content: space-between; font-size: 11px; font-family: monospace;">
@@ -2714,10 +2725,10 @@
             </div>
           </div>
 
-          <div class="compress-card" onclick="selectPreset('high_quality', this)" style="background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: 12px; padding: 14px; cursor: pointer; transition: all 0.2s;">
+          <div class="compress-card" data-preset="high_quality" onclick="selectPreset(this.dataset.preset)" style="background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: 12px; padding: 14px; cursor: pointer; transition: all 0.2s;">
             <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;">
               <span style="font-size: 13px; font-weight: 700; color: #fff;">高画质</span>
-              <span style="font-size: 11px; padding: 2px 6px; border-radius: 6px; background: rgba(255, 255, 255, 0.1); color: var(--text-main); font-family: monospace;">CRF 18</span>
+              <span style="font-size: 11px; padding: 2px 6px; border-radius: 6px; background: rgba(255, 255, 255, 0.1); color: var(--text-main); font-family: monospace;">CPU · CRF 18</span>
             </div>
             <p style="font-size: 11.5px; color: var(--text-muted); line-height: 1.4; margin-bottom: 10px;">优先保留画面细节，保留原生分辨率</p>
             <div style="display: flex; justify-content: space-between; font-size: 11px; font-family: monospace;">
@@ -2726,10 +2737,10 @@
             </div>
           </div>
 
-          <div class="compress-card" onclick="selectPreset('high_compression', this)" style="background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: 12px; padding: 14px; cursor: pointer; transition: all 0.2s;">
+          <div class="compress-card" data-preset="high_compression" onclick="selectPreset(this.dataset.preset)" style="background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: 12px; padding: 14px; cursor: pointer; transition: all 0.2s;">
             <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;">
               <span style="font-size: 13px; font-weight: 700; color: #fff;">高压缩 (HEVC)</span>
-              <span style="font-size: 11px; padding: 2px 6px; border-radius: 6px; background: rgba(188, 140, 255, 0.2); color: #bc8cff; font-family: monospace;">H.265 CRF 24</span>
+              <span style="font-size: 11px; padding: 2px 6px; border-radius: 6px; background: rgba(188, 140, 255, 0.2); color: #bc8cff; font-family: monospace;">CPU · CRF 24</span>
             </div>
             <p style="font-size: 11.5px; color: var(--text-muted); line-height: 1.4; margin-bottom: 10px;">使用 HEVC 编码，偏重体积缩减</p>
             <div style="display: flex; justify-content: space-between; font-size: 11px; font-family: monospace;">
@@ -2738,7 +2749,7 @@
             </div>
           </div>
 
-          <div class="compress-card" onclick="selectPreset('scale_1080p', this)" style="background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: 12px; padding: 14px; cursor: pointer; transition: all 0.2s;">
+          <div class="compress-card" data-preset="scale_1080p" onclick="selectPreset(this.dataset.preset)" style="background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: 12px; padding: 14px; cursor: pointer; transition: all 0.2s;">
             <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;">
               <span style="font-size: 13px; font-weight: 700; color: #fff;">降至 1080p</span>
               <span style="font-size: 11px; padding: 2px 6px; border-radius: 6px; background: rgba(56, 189, 248, 0.2); color: #38bdf8; font-family: monospace;">限高1080</span>
@@ -2749,6 +2760,9 @@
               <span style="color: #bc8cff;">限制画面高度</span>
             </div>
           </div>
+          <label style="grid-column:1/-1"><input id="cutter-use-target" type="checkbox" onchange="setPrototypeTarget('cutter', this.checked ? 60 : undefined)" /> 按原片百分比设目标体积</label>
+          <label id="cutter-target-label" style="grid-column:1/-1" hidden>原片的 <output id="cutter-percent"></output>%（剪辑按保留时长折算） <input id="cutter-target" aria-label="目标体积百分比" type="range" min="1" max="100" oninput="setPrototypeTarget('cutter', Number(this.value))" /></label>
+          <button type="button" class="btn" onclick="protoToggleSettings()">关闭参数</button>
         </div>
 
         <!-- 对比视窗控制工具条 -->
@@ -2808,7 +2822,7 @@
               ● 原画 (未降码)
             </div>
             <div style="position: absolute; top: 12px; right: 14px; background: rgba(0,0,0,0.7); padding: 4px 10px; border-radius: 6px; font-size: 12px; color: #bc8cff; font-family: monospace;" id="split-tag-comp">
-              ● 降码测试 (CRF 22)
+              ● 降码测试 (均衡)
             </div>
           </div>
 
@@ -2823,7 +2837,7 @@
             </div>
             <div style="position: relative; background: #000; border-radius: 12px; border: 1px solid var(--border-subtle); overflow: hidden; display: flex; flex-direction: column;">
               <div style="padding: 8px 12px; background: rgba(255,255,255,0.05); border-bottom: 1px solid var(--border-subtle); font-size: 12px; color: #bc8cff; font-family: monospace; display: flex; justify-content: space-between;">
-                <span id="side-tag-comp">降码压制 (CRF 22)</span>
+                <span id="side-tag-comp">降码压制 (均衡)</span>
                 <span style="color: #3fb950;">压缩画格: 1.05 MB（示意）</span>
               </div>
               <canvas id="canvas-side-comp" style="flex: 1; width: 100%; height: 100%;"></canvas>
@@ -2984,6 +2998,7 @@
           </div>
 
           <!-- 存为方案与主执行按钮 -->
+          <button class="btn" id="cutter-compress-settings" hidden onclick="protoToggleSettings()">压缩参数</button>
           <button class="btn" onclick="saveCurrentToPlans()" style="padding: 6px 12px; font-size: 12px;">存为方案</button>
           <button class="btn btn-primary" id="dock-export-button" onclick="triggerExecution()" style="padding: 7px 18px; font-size: 13px; font-weight: 700;">立即导出</button>
         </div>
@@ -3077,6 +3092,11 @@
       '9:16': { x: 32, y: 5, width: 36, height: 90 },
       '1:1': { x: 25, y: 10, width: 50, height: 80 }
     };
+    const sampleSizes = { sourceMiB: 10, encodedMiB: 11 };
+    function prototypeSkipReason(sizes) {
+      if (!sizes || sizes.encodedMiB < sizes.sourceMiB) return null;
+      return `样例压缩后为 ${sizes.encodedMiB} MiB，原片为 ${sizes.sourceMiB} MiB。已保留原片。`;
+    }
     const state = {
       durationMs: 150000,
       currentMs: 0,
@@ -3143,11 +3163,20 @@
           completedAt: '2026-09-02 18:22 (已完成)',
           cuts: [300000, 2100000],
           decisions: { seg_0: 'discard', seg_1: 'keep', seg_2: 'discard' }
+        },
+        {
+          id: 'plan_compression_skipped', title: '已压缩的录像', sourcePath: 'D:/Movies/已压缩的录像.mp4',
+          compressionOnly: true, compress: { preset: 'balanced', crf: 22, height: 0, gpu: true },
+          demoSizes: sampleSizes, skipReason: prototypeSkipReason(sampleSizes),
+          outputDirectory: 'D:/Movies/压缩', outputPath: null, status: 'completed',
+          totalDurationMs: 60000, keptDurationMs: 60000, cutsCount: 0,
+          updatedAt: '09:40', completedAt: '09:41'
         }
       ]
     };
 
     function switchTab(tabId) {
+      document.getElementById('proto-compress-panel').style.display = 'none';
       document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
       document.querySelectorAll('.tab-page').forEach(el => el.classList.remove('active'));
 
@@ -3446,6 +3475,29 @@
     let prototypePlanPage = 1, prototypeAnchor = null, prototypePaused = false, prototypeDeleteTargets = null;
     const safeText = value => String(value).replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
     function batchSettings() { return batchEdit ? batchEdit.compress : batchConfig; }
+    function selectBatchPreset(preset) {
+      const settings = batchSettings();
+      settings.preset = preset;
+      settings.targetSizePercent = undefined;
+      settings.crf = ({high_quality:18, balanced:22, high_compression:24, scale_1080p:18})[preset] ?? settings.crf;
+      settings.height = preset === 'scale_1080p' ? 1080 : 0;
+      renderBatchSettings();
+    }
+    function renderPrototypeTarget(scope, percent) {
+      document.getElementById(scope + '-use-target').checked = percent !== undefined;
+      document.getElementById(scope + '-target-label').hidden = percent === undefined;
+      document.getElementById(scope + '-target').value = percent ?? 60;
+      document.getElementById(scope + '-percent').value = percent ?? 60;
+    }
+    function setPrototypeTarget(scope, percent) {
+      if (scope === 'batch') {
+        batchSettings().targetSizePercent = percent;
+        renderBatchSettings();
+      } else {
+        labState.targetSizePercent = percent;
+        renderLabSettings();
+      }
+    }
     function addBatchFiles(files) {
       for (const file of files) {
         const source = file.path || file.name;
@@ -3454,15 +3506,20 @@
       }
       renderBatch();
     }
-    function renderBatch() {
+    function renderBatchSettings() {
       const settings = batchSettings();
-      document.getElementById('batch-heading').textContent = batchEdit ? '编辑整片压缩方案' : '批量压缩';
-      document.getElementById('batch-add-actions').style.display = batchEdit ? 'none' : 'flex';
-      document.getElementById('batch-return').style.display = batchEdit ? 'block' : 'none';
-      document.getElementById('batch-preset').value = settings.preset;
+      renderPrototypeTarget('batch', settings.targetSizePercent);
+      document.getElementById('batch-quality-label').hidden = settings.targetSizePercent !== undefined;
+      document.getElementById('batch-preset').value = settings.targetSizePercent === undefined ? settings.preset : 'target';
       document.getElementById('batch-crf').value = settings.crf;
       document.getElementById('batch-height').value = settings.height;
       document.getElementById('batch-gpu').checked = settings.gpu;
+    }
+    function renderBatch() {
+      renderBatchSettings();
+      document.getElementById('batch-heading').textContent = batchEdit ? '编辑整片压缩方案' : '批量压缩';
+      document.getElementById('batch-add-actions').style.display = batchEdit ? 'none' : 'flex';
+      document.getElementById('batch-return').style.display = batchEdit ? 'block' : 'none';
       const list = document.getElementById('batch-file-list'); list.innerHTML = '';
       (batchEdit ? [batchEdit] : batchRows).forEach(row => {
         const item = document.createElement('div'); item.style.cssText = 'padding:12px;border-bottom:1px solid #ffffff18;display:flex;gap:12px;align-items:center';
@@ -3486,7 +3543,9 @@
         if (row.error || !row.title.trim()) continue;
         const existing = state.savedPlans.find(plan => plan.id === row.id);
         if (existing && ['queued','processing'].includes(existing.status)) continue;
-        const plan = { ...row, title: row.title.trim(), compressionOnly: true, compress: {...batchSettings()}, status: 'ready', outputDirectory: row.sourcePath.replace(/[\\/][^\\/]+$/, '') + '/压缩', outputPath: null, cuts: [], decisions: {seg_0:'keep'}, cutsCount:0, totalDurationMs:null, keptDurationMs:null, updatedAt:'刚刚', completedAt:null };
+        const plan = { ...row, title: row.title.trim(), compressionOnly: true, compress: {...batchSettings()},
+          status: 'ready', outputDirectory: row.sourcePath.replace(/[^\\/]*$/, '压缩'), outputPath: null, skipReason: null,
+          cuts: [], decisions: {seg_0:'keep'}, cutsCount:0, totalDurationMs:null, keptDurationMs:null, updatedAt:'刚刚', completedAt:null };
         if (existing) Object.assign(existing, plan); else state.savedPlans.unshift(plan);
         if (!batchEdit) batchRows = batchRows.filter(item => item !== row);
         saved++;
@@ -3508,10 +3567,24 @@
       prototypeAnchor = id;
       renderPlansList();
     }
-    function prototypeButton(label, click) {
+    function prototypeButton(label, click, style = '') {
       const button = document.createElement('button');
-      button.className = 'btn'; button.textContent = label; button.onclick = click;
+      button.className = ('btn ' + style).trim(); button.textContent = label; button.onclick = click;
       return button;
+    }
+    function addExecutionButtons(actions, plan) {
+      if (plan.status === 'processing') {
+        actions.prepend(prototypeButton('停止导出', () => stopPrototypePlans(plan.id), 'btn-danger'));
+      } else if (plan.status === 'queued') {
+        actions.prepend(prototypeButton('移出队列', () => applyPrototypeSelection('移出队列', [plan])));
+        if (prototypePaused) {
+          if (prototypePriorityId === plan.id) actions.prepend('优先任务');
+          else actions.prepend(prototypeButton('单独启动', () => prioritizePrototypePlan(plan.id)));
+        }
+      } else {
+        const labels = { ready: '🚀 立即执行', completed: '↻ 重新导出', failed: '重试' };
+        actions.prepend(prototypeButton(labels[plan.status], () => executePlan(plan.id), plan.status === 'ready' ? 'btn-primary' : ''));
+      }
     }
     function prototypeDeleteMessage() {
       return `删除 ${prototypeDeleteTargets.length} 项方案记录？原视频和已导出的文件都会保留。`;
@@ -3528,8 +3601,7 @@
       for (const plan of targets) {
         selectedPrototypePlans.delete(plan.id);
         if (action === '执行' || action === '重试') { executePlan(plan.id); continue; }
-        const index = prototypeQueue.indexOf(plan.id);
-        if (index >= 0) prototypeQueue.splice(index, 1);
+        removeFromPrototypeQueue(plan.id);
         if (action === '移出队列') plan.status = 'ready';
         else state.savedPlans = state.savedPlans.filter(item => item.id !== plan.id);
       }
@@ -3558,6 +3630,7 @@
         document.getElementById('prototype-notice-confirm').disabled = !prototypeDeleteTargets.length;
       }
       document.getElementById('prototype-pause').textContent = prototypePaused ? '恢复队列' : '当前任务完成后暂停';
+      document.getElementById('prototype-stop-all').disabled = !prototypeActive && prototypeQueue.length === 0;
       const pages = Math.max(1, Math.ceil(filtered.length / 50));
       prototypePlanPage = Math.min(prototypePlanPage, pages);
       const visible = filtered.slice((prototypePlanPage - 1) * 50, prototypePlanPage * 50);
@@ -3597,7 +3670,6 @@
 
       visible.forEach((plan) => {
         const isCompleted = plan.status === 'completed';
-        const busy = ['queued', 'processing'].includes(plan.status);
         const card = document.createElement('div');
         card.className = 'plan-card';
         if (selectedPrototypePlans.has(plan.id)) card.style.borderColor = '#a78bfa';
@@ -3612,14 +3684,14 @@
               <input type="checkbox" aria-label="选择方案" ${selectedPrototypePlans.has(plan.id) ? 'checked' : ''} />
               <span>${safeText(plan.title)}</span><span style="color:#bc8cff;font-size:11px">${plan.compressionOnly ? '整片压缩' : plan.exportPrecision === 'frame' ? '精确导出' : plan.compressEnabled ? '智能降码' : '快速无损'}</span>
               <span class="status-tag ${isCompleted ? 'completed' : 'ready'}">
-                ${isCompleted ? '✔ 已完成 · 100%' : plan.status === 'queued' ? '等待处理' : plan.status === 'processing' ? '处理中' : plan.status === 'failed' ? '失败' : '⏳ 待执行'}
+                ${isCompleted ? (plan.skipReason ? '已跳过' : '✔ 已完成 · 100%') : plan.status === 'queued' ? '等待处理' : plan.status === 'processing' ? '处理中' : plan.status === 'failed' ? '失败' : '⏳ 待执行'}
               </span>
               ${plan.spatialCrop ? `<span class="spatial-badge" title="包含画幅裁切配置">📐 ${plan.spatialCrop}</span>` : ''}
               ${plan.masksCount ? `<span class="spatial-badge" title="包含去水印遮罩">💧 ${plan.masksCount}处去水印</span>` : ''}
             </div>
             <div class="plan-path-sub">来源: ${safeText(plan.sourcePath)}</div>
             <div class="plan-path-sub" style="color: ${isCompleted ? '#3fb950' : '#58a6ff'};">
-              ${plan.outputPath ? '产物示意: ' + safeText(plan.outputPath) : '输出目录: ' + safeText(plan.outputDirectory)} ${isCompleted ? '(演示完成)' : ''}
+              ${isCompleted && plan.skipReason ? safeText(plan.skipReason) : plan.outputPath ? '产物示意 · ' + safeText(plan.outputPath) : '输出目录 · ' + safeText(plan.outputDirectory)}
             </div>
             <div class="plan-meta-row">
               <span>切点: ${plan.cutsCount} 个</span>
@@ -3635,16 +3707,7 @@
             <progress aria-label="导出进度" max="100" ${plan.progressPercent == null ? '' : `value="${plan.progressPercent}"`} style="width:100%;accent-color:#58a6ff;"></progress>
           </div>` : ''}
           <div class="plan-actions">
-            ${isCompleted ? `
-              <button class="btn" style="color: #3fb950; border-color: rgba(35, 134, 54, 0.35);" onclick="executePlan('${plan.id}')" title="再次执行重新导出">
-                ↻ 重新导出
-              </button>
-            ` : `
-              <button class="btn btn-primary" ${busy ? 'disabled' : ''} onclick="executePlan('${plan.id}')" title="提交后台队列">
-                ${busy ? '已接受任务' : '🚀 立即执行'}
-              </button>
-            `}
-            <button class="btn" onclick="loadPlanToCutter('${plan.id}')" title="载入到工作台微调切点">
+            <button class="btn" onclick="loadPlanToCutter('${plan.id}')" title="编辑方案">
               ✏ 编辑
             </button>
             <button class="btn btn-danger" ${plan.status === 'processing' ? 'disabled' : ''} onclick="deletePlan('${plan.id}')" title="${plan.status === 'processing' ? '处理中，完成后可删除' : '移除排队任务并删除方案'}">
@@ -3652,6 +3715,7 @@
             </button>
           </div>
         `;
+        addExecutionButtons(card.querySelector('.plan-actions'), plan);
         container.appendChild(card);
       });
     }
@@ -3679,6 +3743,7 @@
         outputPath: prototypeOutputPath(state.currentVideoPath, '剪辑方案'),
         exportPrecision: state.exportPrecision,
         compressEnabled: prototypeExportMode() === 'compress',
+        compress: { preset: labState.preset, targetSizePercent: labState.targetSizePercent },
         cropConfig: structuredClone(state.cropConfig), maskList: structuredClone(state.maskList),
         spatialCrop: hasPrototypeSpatial() ? state.cropConfig.ratio : null, masksCount: state.maskList.length,
         totalDurationMs: state.durationMs,
@@ -3706,6 +3771,9 @@
       state.decisions = { ...plan.decisions };
       state.outputMode = plan.outputMode || 'single'; state.outputGroups = { ...plan.outputGroups };
       state.exportPrecision = plan.exportPrecision || 'keyframe'; state.compressEnabled = !!plan.compressEnabled;
+      labState.preset = plan.compress?.preset ?? 'balanced';
+      labState.targetSizePercent = plan.compress?.targetSizePercent;
+      renderLabSettings();
       state.cropConfig = structuredClone(plan.cropConfig || { x: 0, y: 0, width: 100, height: 100, ratio: 'free', locked: false });
       state.maskList = structuredClone(plan.maskList || []); state.durationMs = plan.totalDurationMs;
       renderSpatialOverlay(); updateExportModeIndicator();
@@ -3726,41 +3794,100 @@
       if (await showPrototypeNotice('删除方案', '确认删除该演示记录？', true)) {
         const current = state.savedPlans.findIndex(plan => plan.id === id && plan.status !== 'processing');
         if (current < 0) return;
+        removeFromPrototypeQueue(id);
         state.savedPlans.splice(current, 1);
         renderPlansList();
       }
     }
 
     const prototypeQueue = [];
-    let prototypeRunning = false;
+    let prototypeActive = null, prototypePriorityId = null, prototypeTimer = null;
+    function togglePrototypePause() {
+      prototypePaused = !prototypePaused;
+      if (!prototypePaused && prototypePriorityId) {
+        const id = prototypePriorityId;
+        removeFromPrototypeQueue(id);
+        prototypeQueue.unshift(id);
+      }
+      drainPrototypeQueue();
+      renderPlansList();
+    }
+    function removeFromPrototypeQueue(id) {
+      const index = prototypeQueue.indexOf(id);
+      if (index >= 0) prototypeQueue.splice(index, 1);
+      if (prototypePriorityId === id) prototypePriorityId = null;
+    }
+    function prioritizePrototypePlan(id) {
+      if (!prototypePaused || !prototypeQueue.includes(id)) return;
+      prototypePriorityId = id;
+      drainPrototypeQueue();
+      renderPlansList();
+    }
+    async function stopPrototypePlans(id) {
+      const active = prototypeActive;
+      if (id && active?.id !== id) return;
+      const confirmed = await showPrototypeNotice(id ? '停止导出' : '全部停止',
+        id ? '停止当前任务并清理未完成的导出？' : '停止当前任务并将所有排队方案移回待执行？',
+        true, id ? '确认停止' : '确认全部停止');
+      if (!confirmed || (id && prototypeActive !== active)) return;
+      if (!id) {
+        for (const queuedId of prototypeQueue) state.savedPlans.find(p => p.id === queuedId).status = 'ready';
+        prototypeQueue.length = 0;
+        prototypePriorityId = null;
+      }
+      if (prototypeActive && !prototypeActive.finalizing) {
+        clearTimeout(prototypeTimer);
+        prototypeActive.plan.status = 'ready';
+        prototypeActive = null;
+      }
+      renderPlansList();
+      drainPrototypeQueue();
+    }
     function executePlan(planId) {
       const plan = state.savedPlans.find(p => p.id === planId);
       if (!plan || ['queued', 'processing'].includes(plan.status)) return;
-      plan.status = 'queued';
+      plan.status = 'queued'; plan.skipReason = null; plan.completedAt = null;
       selectedPrototypePlans.delete(planId);
       prototypeQueue.push(planId);
       renderPlansList();
       drainPrototypeQueue();
     }
     function drainPrototypeQueue() {
-      if (prototypeRunning || prototypePaused) return;
-      let plan;
-      while (prototypeQueue.length && !plan) { const id = prototypeQueue.shift(); plan = state.savedPlans.find(item => item.id === id); }
-      if (!plan) return;
-      prototypeRunning = true;
-      plan.status = 'processing'; plan.progressPercent = null; plan.progressStage = '准备中'; renderPlansList();
-      setTimeout(() => {
-        if (!state.savedPlans.includes(plan)) { prototypeRunning = false; drainPrototypeQueue(); return; }
-        plan.status = 'processing'; plan.progressPercent = null; plan.progressStage = '检查视频'; renderPlansList();
-        // 原型仅演示阶段变化，正式应用读取实际 FFmpeg 进度。
-        const processing = plan.exportPrecision === 'frame' ? '按帧边界编码' : plan.compressionOnly || plan.compressEnabled ? '转码中' : '复制保留片段';
-        const stages = [[processing, 25], [processing, 50], [processing, 75], [processing, 94], ['校验产物', 95], ['发布中', 97], ['等待保存结果', 99]];
-        stages.forEach(([stage, percent], index) => setTimeout(() => {
-          if (plan.compressionOnly && index === 0) { plan.totalDurationMs = 60000; plan.keptDurationMs = 60000; }
-          plan.progressStage = stage; plan.progressPercent = percent; renderPlansList();
-        }, (index + 1) * 600));
-        setTimeout(() => { plan.status = 'completed'; if (plan.compressionOnly) plan.outputPath = plan.outputDirectory + '/' + plan.title + '.mp4'; plan.completedAt = new Date().toLocaleTimeString(); renderPlansList(); prototypeRunning = false; drainPrototypeQueue(); }, 5200);
-      }, 1500);
+      if (prototypeActive) return;
+      const id = prototypePriorityId ?? (prototypePaused ? null : prototypeQueue[0]);
+      if (!id) return;
+      removeFromPrototypeQueue(id);
+      const plan = state.savedPlans.find(p => p.id === id);
+      const run = { id, plan, finalizing: false };
+      prototypeActive = run;
+      plan.status = 'processing';
+
+      const processing = plan.exportPrecision === 'frame' ? '按帧边界编码' : plan.compressionOnly || plan.compressEnabled ? '转码中' : '复制保留片段';
+      const skipReason = plan.compressionOnly ? prototypeSkipReason(plan.demoSizes) : null;
+      const stages = [['准备中', null], ['检查视频', null], [processing, 25], [processing, 75], ['校验产物', 95]];
+      if (!skipReason) stages.push(['发布中', 97]);
+      stages.push(['等待保存结果', 99]);
+      function advance(index) {
+        if (prototypeActive !== run) return;
+        if (index === stages.length) {
+          plan.status = 'completed';
+          plan.completedAt = new Date().toLocaleTimeString();
+          prototypeActive = null;
+          renderPlansList();
+          drainPrototypeQueue();
+          return;
+        }
+        [plan.progressStage, plan.progressPercent] = stages[index];
+        if (plan.compressionOnly && index === 2) plan.totalDurationMs = plan.keptDurationMs = 60000;
+        if (index === stages.length - 1) {
+          run.finalizing = true;
+          plan.skipReason = skipReason;
+          if (plan.compressionOnly) plan.outputPath = skipReason ? null : plan.outputDirectory + '/' + plan.title + '.mp4';
+        }
+        renderPlansList();
+        prototypeTimer = setTimeout(() => advance(index + 1), 800);
+      }
+      advance(0);
     }
 
     function batchExecutePlans() {
@@ -3775,7 +3902,7 @@
 
     function openConfigModal() {
       document.getElementById('modal-title').innerText = '配置保存位置示意';
-      document.getElementById('plan-json-display').innerText = '程序目录/\n  VideoCutTool.exe\n  workspace.json  → 指向选定的数据目录\n  app/            → 完整运行目录\n\n数据目录/\n  config.json     → 实际运行配置\n  plans/          → 已保存方案\n  其他持久数据     → 恢复记录与完整媒体索引';
+      document.getElementById('plan-json-display').innerText = '便携包目录/\n  VideoCutTool.exe      → 桌面入口\n  VideoCutTool-cli.exe  → 命令行入口\n  app/                  → 完整运行目录\n\n桌面绑定外部数据目录后，程序旁会生成 workspace.json。\n\n数据目录/\n  config.json     → 实际运行配置\n  plans/          → 已保存方案\n  其他持久数据     → 恢复记录与完整媒体索引';
       document.getElementById('plan-modal').classList.add('open');
     }
 
@@ -4026,23 +4153,23 @@
       isDragging: false
     };
 
-    function selectPreset(preset, el) {
+    function selectPreset(preset) {
       labState.preset = preset;
-      document.querySelectorAll('.compress-card').forEach(c => {
-        c.style.borderColor = 'var(--border-subtle)';
-        c.classList.remove('active');
+      labState.targetSizePercent = undefined;
+      renderLabSettings();
+    }
+    function renderLabSettings() {
+      const percent = labState.targetSizePercent;
+      renderPrototypeTarget('cutter', percent);
+      document.querySelectorAll('.compress-card').forEach(card => {
+        const selected = percent === undefined && card.dataset.preset === labState.preset;
+        card.style.borderColor = selected ? 'var(--accent-blue)' : 'var(--border-subtle)';
+        card.classList.toggle('active', selected);
       });
-      el.style.borderColor = 'var(--accent-blue)';
-      el.classList.add('active');
-
-      const tags = {
-        balanced: 'CRF 22',
-        high_quality: 'CRF 18',
-        high_compression: 'H.265 CRF 24',
-        scale_1080p: '1080p CRF 18'
-      };
-      document.getElementById('split-tag-comp').innerText = `● 降码测试 (${tags[preset]})`;
-      document.getElementById('side-tag-comp').innerText = `降码压制 (${tags[preset]})`;
+      const names = { balanced: '均衡', high_quality: '高画质', high_compression: '高压缩', scale_1080p: '降至 1080p' };
+      const label = percent === undefined ? names[labState.preset] : '目标约 ' + percent + '%';
+      document.getElementById('split-tag-comp').innerText = `● 降码测试 (${label})`;
+      document.getElementById('side-tag-comp').innerText = `降码压制 (${label})`;
       drawLabCanvases();
     }
 
@@ -4286,7 +4413,8 @@
       ctx.fillStyle = '#ffffff';
       ctx.font = 'bold 22px ui-monospace, Consolas, monospace';
       ctx.textAlign = 'center';
-      ctx.fillText(isCompressed ? `COMPRESSED (${labState.preset.toUpperCase()})` : 'ORIGINAL (UNCOMPRESSED)', 0, -15);
+      const quality = labState.targetSizePercent === undefined ? labState.preset.toUpperCase() : labState.targetSizePercent + '%';
+      ctx.fillText(isCompressed ? `COMPRESSED (${quality})` : 'ORIGINAL (UNCOMPRESSED)', 0, -15);
 
       ctx.font = '14px ui-monospace, Consolas, monospace';
       ctx.fillStyle = isCompressed ? '#bc8cff' : '#79c0ff';
@@ -4500,6 +4628,7 @@
       dot.style.background = mode === 'keyframe' ? '#58a6ff' : '#bc8cff';
       badge.textContent = mode === 'frame' ? '● 按显示帧边界导出' : '● 关键帧保全';
       document.getElementById('export-mode').value = mode;
+      document.getElementById('cutter-compress-settings').hidden = mode !== 'compress';
       ['keyframe', 'compress', 'frame'].forEach(m => {
         const btn = document.getElementById(`pill-mode-${m}`);
         if (btn) btn.classList.toggle('active', mode === m);
@@ -4903,6 +5032,8 @@
 
     function v2SetExportMode(mode) {
       v2State.exportMode = mode;
+      document.getElementById('v2-keyframe-hint').hidden = mode === 'precise';
+      document.getElementById('v2-compress-settings').hidden = mode !== 'compress';
       ['keyframe', 'precise', 'compress'].forEach(m => {
         const btn = document.getElementById(`v2-mode-${m}`);
         if (btn) btn.classList.toggle('active', m === mode);
@@ -5183,6 +5314,8 @@
       v2DrawTimeline();
       v2DrawScreen();
     });
+    document.body.append(document.getElementById('proto-compress-panel'));
+    renderLabSettings();
     resizeTimeline();
     renderSegmentCards();
     updateUI();

@@ -10,7 +10,7 @@
 
 - 使用便携目录发行，根目录提供原生启动器，运行时集中在 `app/`，避免每次启动自解压。
 - 根目录的 `workspace.json` 只承担数据目录指针职责；实际配置及方案由用户选定的数据目录承载。
-- 启动互斥与窗口显示时机由 [electron/main.ts](../../electron/main.ts)维护；构建和启动器细节分别查 [build-portable.ps1](../../scripts/build-portable.ps1)及 [launcher.cs](../../scripts/launcher.cs)。
+- 桌面启动互斥与窗口显示时机由 [electron/desktop.ts](../../electron/desktop.ts)维护。构建与启动器细节分别见 [build-portable.ps1](../../scripts/build-portable.ps1) 和 [launcher.cs](../../scripts/launcher.cs)。
 
 ## Consequences
 

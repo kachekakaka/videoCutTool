@@ -866,7 +866,6 @@ export const CutterPage: React.FC<CutterPageProps> = ({
     });
   };
 
-  // 切换首帧封面剥离偏好
   const handleToggleCover = (val: boolean) => {
     commitDraftChange((d) => {
       d.stripOriginalCover = val;
@@ -1977,10 +1976,9 @@ export const CutterPage: React.FC<CutterPageProps> = ({
                 </div>
               )}
 
-              {/* 首帧封面开关微型胶囊 */}
               <label
                 className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-zinc-800/80 hover:bg-zinc-700/80 border border-white/10 text-xs text-zinc-300 hover:text-white cursor-pointer select-none transition-colors shrink-0"
-                title="勾选后剥离原片固定封面，让切片视频自动展示各段首帧画面，防止所有切片封面雷同"
+                title="勾选后仅导出动态视频和全部音轨，剥离固定封面、字幕和附件。取消勾选会请求保留全部轨道。"
               >
                 <input
                   type="checkbox"
@@ -1988,7 +1986,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
                   onChange={(e) => handleToggleCover(e.target.checked)}
                   className="w-3.5 h-3.5 accent-blue-500 rounded cursor-pointer"
                 />
-                <span className="text-[11px] whitespace-nowrap">首帧封面</span>
+                <span className="text-[11px] whitespace-nowrap">仅留音视频</span>
               </label>
 
               {/* 存为方案按钮 */}

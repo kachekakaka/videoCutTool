@@ -4,25 +4,31 @@
 
 ## 文档导航
 
-一项事实一个真源；按正在处理的问题选择入口：
+按正在处理的问题选择入口。
 
 | 需要了解或修改什么 | 权威入口 |
 | --- | --- |
+| 第一次使用便携包或从源码启动 | [首次运行](#首次运行) |
 | 授权、协作、Git 与临时文件边界 | [AGENTS.md](AGENTS.md) |
 | 业务概念与术语含义 | [CONTEXT.md](CONTEXT.md) |
 | 命令行压缩、无损剪切及程序调用 | [CLI 使用契约](docs/CLI.md) |
 | 模块职责、媒体读取成本、数据归属 | [docs/架构.md](docs/架构.md)；接口字段查其中链接的源码 |
 | 页面布局与交互演示 | [唯一原型](docs/prototypes/prototype.html)，新页面在原文件追加 Tab |
 | 当前待做与暂缓事项 | [待做事项](docs/待做事项.md) |
-| 已完成事项及其验收范围 | [完成任务归档](archive/docs/20261023-已完成任务归档.md) |
 | 长期决定的原因与取舍 | [ADR](docs/adr/)，按各篇状态区分现行与历史内容 |
-| 一次任务的实施与验收 | [活动方案](docs/方案/)；完成并验证后移入[方案归档](archive/docs/方案/)，生命周期遵循 AGENTS |
+| 选择测试、核对证据或交付候选包 | [验证与交付](#验证与交付)，构建和旧产物清理见[开发与协作约束](#开发与协作约束) |
+| 查一次任务的实施与验收 | 进行中查[活动方案](docs/方案/)，已完成按任务名查[方案归档](archive/docs/方案/)及方案头部的验收记录。早期任务另有[阶段归档](archive/docs/20261023-已完成任务归档.md)。 |
 
 架构文档持续维护，不参加一次性方案归档。历史方案与 ADR 不充当现行接口或参数表；后续修改应链接当前真源并注明替代关系。暂缓验收不等于已通过，归档记录须保留具体覆盖范围。
 
 ## 核心设计原则
 
-关键帧模式优先保全所选内容，精确模式按显示帧边界重新编码；模式、适用限制和实现入口见[导出模式](docs/架构.md#导出模式)。界面交互约定见[界面与范围边界](docs/架构.md#界面与范围边界)，业务名词以 CONTEXT 为准。
+选择剪辑边界、保留轨道或压缩方式时查[导出模式](docs/架构.md#导出模式)。修改页面交互时查[界面与范围边界](docs/架构.md#界面与范围边界)。
+
+## 首次运行
+
+- 使用 Windows x64 便携包时，完整解压后双击根目录的 `VideoCutTool.exe`。按首次启动提示选择数据目录。选择程序目录以外的位置时，桌面用程序旁的 `workspace.json` 记住选择。命令行使用另一个数据目录，调用示例见 [CLI 使用说明](docs/CLI.md#使用)。
+- 从源码启动时，在项目根目录用 Node.js 和 npm 依次运行 `npm ci`、`npm run dev`。开发时处理媒体需要可用的 FFmpeg 和 FFprobe，均可通过 PATH 提供。
 
 ## 开发与协作约束
 
@@ -32,7 +38,9 @@
 
 换会话时，同一工作区可用一句“请实施〈方案相对路径〉，完成约定验收”。跨工作区且方案尚未提交时，用“请读取〈方案原件绝对路径〉，在〈实施工作区绝对路径〉实施并完成约定验收”。复核交接写明只读核对或修复，并列出剩余问题、复现动作及预期结果。
 
-Windows 便携构建使用 PATH 中的 PowerShell 7 执行 [build-portable.ps1](scripts/build-portable.ps1)，原 BAT 入口转发到该脚本。使用 `-BuildOnly` 只验证候选包。构建资源可通过 `VCT_FFMPEG_PATH`、`VCT_FFPROBE_PATH` 指定完整路径，解析与验证规则见 [electron-builder.cjs](scripts/electron-builder.cjs)。候选包验证通过后才切换正式目录，构建失败保留旧版本；使用时保留根启动器与 `app/` 的完整结构。
+Windows 便携构建用 PATH 中的 PowerShell 7 执行 [build-portable.ps1](scripts/build-portable.ps1)。`-BuildOnly` 构建并验证新候选包，保留当前正式版。**构建开始时以及候选包验证成功后，脚本都会自动清理符合规则的已登记旧产物。** 要先查看当前清单，运行 `pwsh -File scripts/cleanup-artifacts.ps1`。手动执行清理时才给这条预览命令加 `-Apply`。
+
+常规构建在候选包通过后切换正式目录。构建所用 FFmpeg 和 FFprobe 可分别通过 `VCT_FFMPEG_PATH`、`VCT_FFPROBE_PATH` 指定，解析规则见 [electron-builder.cjs](scripts/electron-builder.cjs)。
 
 从任务验收记录取出已通过目标场景的**原候选目录**，可直接把两个启动器和 `app/` 打成 ZIP。把下例中的占位路径换成实际路径，在候选目录之外选一个新文件名。各工作区的 `videoCutTool_tmp/portable-<32 位十六进制编号>/` 是构建专用目录，即使登记损坏也受保护。候选已切换为当前正式版时，仍填写原候选路径。脚本会核对原候选、正式版登记和磁盘文件，成功后显示候选登记 ID、实际取源目录和 ZIP 路径。
 
@@ -40,7 +48,7 @@ Windows 便携构建使用 PATH 中的 PowerShell 7 执行 [build-portable.ps1](
 pwsh -File scripts/build-portable.ps1 -ZipFromCandidate '〈原候选目录的绝对路径〉' -ZipPath '〈交付目录〉/VideoCutTool-win-x64.zip'
 ```
 
-手动预览已登记旧产物的清理清单使用 `pwsh -File scripts/cleanup-artifacts.ps1`，添加 `-Apply` 才执行删除。发布副本和一次性验证素材的登记入口见 [portable-artifacts.ps1](scripts/portable-artifacts.ps1)；发布登记要求已关联合格候选并确认实际验收完成。媒体、索引、缓存和报告的保护边界见[数据与产物归属](docs/架构.md#数据与产物归属)。
+发布副本和一次性验证素材的登记入口见 [portable-artifacts.ps1](scripts/portable-artifacts.ps1)。发布登记要求已关联合格候选并确认实际验收完成。媒体、索引、缓存和报告的保护边界见[数据与产物归属](docs/架构.md#数据与产物归属)。
 
 ## 验证与交付
 
@@ -58,7 +66,7 @@ pwsh -File scripts/build-portable.ps1 -ZipFromCandidate '〈原候选目录的�
 - 布局修改先核对当前尺寸、参考版本和需要保持的视觉关系；主观观感尽早展示局部效果。
 - 性能问题先记录素材格式、体积、数量与等待环节，复现并计时。覆盖相关历史问题（如大 FLV 的非零起始时间戳、调参后缓存过期再保存）；没有原素材时注明替代样本与结论限制。区分整片扫描、换封装、重新编码，以及磁盘、CPU、内存成本。
 - 比较 CPU 与 GPU 编码速度时，在同一台机器上用同一片段和可比的输出要求，各记一行实际编码器、参数、计时起止、耗时和成品大小。结论注明机器和片段，缺哪组对照就写明哪组待测。
-- 类型检查可单独运行 `npx tsc --noEmit`，无需完整打包。保留既有纯函数测试，按受影响模块选跑；新增测试针对实际风险，不为样式修改扩展测试。关键帧向左吸附不变量继续由 [RetentionPlanner.test.ts](tests/RetentionPlanner.test.ts) 保护。不引入组件测试、UI/E2E 工程、CI 门禁或覆盖率指标。
+- 类型检查运行 `npx tsc --noEmit`。按改动选跑现有测试，例如队列暂停与停止运行 `npm test -- tests/ExecutionControl.test.ts`。剪辑边界查 [RetentionPlanner 测试](tests/RetentionPlanner.test.ts)，命令行参数和回执查 [CLI 测试](tests/Cli.test.ts)。新增测试针对实际风险，不为样式修改扩展测试。项目不引入组件测试、UI/E2E 工程、CI 门禁或覆盖率指标。
 - 需要界面验证时，先检查 Playwright 对目标 Electron／网页的连接能力；仅在不可用或涉及其无法覆盖的原生操作时，用 Computer Use 补充并说明原因。一次性验证资产遵循 AGENTS 的临时目录规则。
 - 文档检查为手动入口，检查仓库 Markdown 的本地目标及 Markdown／HTML 锚点；仓库内失效引用报错，仓库外临时证据缺失给出警告。工具只检查引用能否到达，报告是否对应同一任务与版本仍须人工核对。
 

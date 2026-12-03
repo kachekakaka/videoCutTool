@@ -113,6 +113,7 @@ export const BatchCompressionPage: React.FC<{ editRequest: { record: PlanRecord;
   };
   const liveEdit = edit && plans.find(plan => plan.id === edit.id);
   const editBusy = Boolean(edit && (['queued', 'processing'].includes(liveEdit?.status || edit.status) || engine.activePlanId === edit.id || engine.queuedIds.includes(edit.id)));
+  const stripOriginalCover = edit ? edit.stripOriginalCover !== false : config.stripOriginalCover;
   const save = async () => {
     if (locked.current || editBusy || !window.electronAPI) return;
     locked.current = true; setSaving(true); setNotice('');
@@ -120,7 +121,6 @@ export const BatchCompressionPage: React.FC<{ editRequest: { record: PlanRecord;
     const editing = edit;
     const editToken = incomingEdit.current;
     const settings = structuredClone(editing ? editCompress : compress);
-    const cover = editing ? editing.stripOriginalCover !== false : config.stripOriginalCover;
     const selected = editing ? [{ id: editing.id, path: editing.sourcePath, title: editTitle }] : rowRef.current.filter(row => row.media && row.media.check !== 'invalid' && !row.checking).map(row => ({ ...row }));
     setSaveProgress({ done: 0, total: selected.length });
     let success = 0, failures = 0;
@@ -128,7 +128,7 @@ export const BatchCompressionPage: React.FC<{ editRequest: { record: PlanRecord;
       for (const row of selected) {
         try {
           const saved = await api.saveCompressionPlan({ id: row.id, sourcePath: row.path, title: row.title, compress: settings,
-            stripOriginalCover: cover, ...(editing ? { expectedUpdatedAt: editing.updatedAt } : {}) });
+            stripOriginalCover, ...(editing ? { expectedUpdatedAt: editing.updatedAt } : {}) });
           success++;
           if (editing) { if (incomingEdit.current === editToken && saved.compressionOnly) setEdit(saved); }
           else mutate(list => list.filter(item => item.id !== row.id));
@@ -163,7 +163,11 @@ export const BatchCompressionPage: React.FC<{ editRequest: { record: PlanRecord;
         <aside className="rounded-2xl border border-white/10 bg-[#161b22]/70 p-5 space-y-5">
           <h2 className="text-sm font-semibold">{edit ? '压缩参数' : '整批共用参数'}</h2>
           <CompressionSettings value={value} onChange={edit ? setEditCompress : setCompress} disabled={saving || editBusy} />
-          <div className="border-t border-white/10 pt-4 space-y-2"><h2 className="text-xs font-semibold">输出位置</h2><p className="text-xs text-zinc-400">各原视频所在目录下的「压缩」文件夹，不按方案分目录。</p></div>
+          <div className="border-t border-white/10 pt-4 space-y-2">
+            <h2 className="text-xs font-semibold">输出</h2>
+            <p className="text-xs text-zinc-400">{stripOriginalCover ? '仅保留动态视频和全部音轨，剥离固定封面、字幕和附件。' : '请求保留全部轨道，容器不兼容时会报错。'}</p>
+            <p className="text-xs text-zinc-400">压缩后比原片小才写入原视频旁的「压缩」文件夹。等大或更大时显示“已跳过”。</p>
+          </div>
           <button disabled={saving || editBusy || (!edit && !ready)} onClick={save} className="w-full p-3 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-40 disabled:cursor-not-allowed text-sm font-bold"><Save className="w-4 h-4 inline mr-2" />{saving ? `正在保存 ${saveProgress.done} / ${saveProgress.total}` : edit ? '保存修改' : `保存方案（${ready}）`}</button>
           <p className="text-[11px] text-zinc-500">保存后不会立即压缩。时长及素材完整性将在执行时确认，请在方案中心勾选执行。</p>
         </aside>

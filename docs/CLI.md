@@ -12,17 +12,19 @@ Windows x64 便携包根目录的 `VideoCutTool-cli.exe` 提供无窗口处理�
 .\VideoCutTool-cli.exe --version
 ```
 
-`--input`、`--output`、`--data-dir` 必填且必须是绝对路径。输出参数是完整文件名，父目录必须已存在且可写；目标不能已存在，也不能是原片的别名或硬链接。不覆盖、不自动改名。容器后缀必须符合[格式解析器](../src/main/services/MediaFormatResolver.ts)选择，例如原 FLV 无损剪切沿用 `.flv`，不能要求直接输出 `.mp4`。
+`--input`、`--output`、`--data-dir` 必填且必须是绝对路径。`--output` 填尚未使用的完整文件名，父目录须已存在、可写并支持创建硬链接。原片和目标可以在不同盘。Windows 已验证 NTFS，FAT/exFAT 无法发布成品。目标指向已有文件（含原片的别名或硬链接）会报错。后缀须符合所选容器，例如原 FLV 可无损沿用 `.flv` 时不能指定 `.mp4`。[同卷处理与发布](架构.md#同卷处理与发布) · [格式解析器](../src/main/services/MediaFormatResolver.ts)
 
-压缩默认 `balanced` 预设、`auto` 编码器；预设和参数范围以[共享校验](../src/main/services/ProcessingValidation.ts)及[预设实现](../src/shared/compressPresets.ts)为准。`--crf` 和 `--max-height` 只在 `--preset custom` 时允许。`--encoder` 可选 `auto/cpu/nvenc/qsv`，成功结果返回实际编码器。显式硬件编码器不可用时失败；自动选择沿用引擎的探测及回退规则。
+压缩默认使用 `balanced` 预设和 `auto` 编码器。需要估算目标体积时可加 `--target-percent 60`，表示目标约为原片的 60%，接受 1 到 100 的整数，与 `--crf` 互斥。`--crf` 和 `--max-height` 只在 `--preset custom` 时允许。`--encoder` 可选 `auto/cpu/nvenc/qsv`，成功结果返回实际编码器。显式指定的硬件编码器不可用时失败，自动选择沿用引擎的探测和回退规则。[参数校验](../src/main/services/ProcessingValidation.ts) · [压缩预设](../src/shared/compressPresets.ts)
 
 剪切的 `--range 起点:终点` 使用非负整数毫秒，可重复，最多 5000 个。起点必须小于终点，区间须递增、不重叠且不超过有效时长。多个保留区间按原片顺序合成一个文件。当前仅提供关键帧无损剪切：实际起点可能提前、片尾可能扩出，扩展后的区间可能重叠，不承诺逐帧精确。具体规则见[导出模式](架构.md#导出模式)。剪切不接受压缩参数。
 
-默认沿用当前导出的封面去除策略；`--keep-cover` 请求保留。流与容器不兼容时明确失败。未知选项、缺值、除 `--range` 外的重复选项均报错。帮助和版本输出普通文本，不创建业务数据和运行目录。
+两个命令默认仅保留动态视频和全部音轨，固定封面、独立字幕轨和附件会一并剥离。使用 `--keep-cover` 请求保留全部轨道，已选轨道与容器不兼容会报错。[轨道选择](架构.md#轨道选择)
+
+未知选项、缺值、除 `--range` 外的重复选项均报错。帮助和版本输出普通文本，不创建业务数据和运行目录。
 
 ## 调用结果
 
-整片压缩可传 `--target-percent 60`，按原片大小的 60% 估算目标体积。取值为 1 到 100 的整数，与 `--crf` 互斥。整片压缩完成后，文件等大或变大时保留原片，返回 `ok:true`、`status:"skipped"`、空的 `outputPaths` 和具体的 `skipReason`，退出码为 0。
+整片压缩结果与原片等大或更大时保留原片，返回 `ok:true`、`status:"skipped"`、空的 `outputPaths` 和具体的 `skipReason`，退出码为 0。所有压缩预设和目标百分比都适用，调用方可用 `status` 区分“已跳过”和“有新成品”。
 
 业务命令的 stdout 仅一行 UTF-8 JSON；进度与诊断写 stderr。请同时读取两个标准流，并等待进程退出，核对退出码。不要把“进程启动成功”视为任务成功，也不要只凭目标文件存在判断任务完成。
 

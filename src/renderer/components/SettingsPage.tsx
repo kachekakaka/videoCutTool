@@ -88,15 +88,15 @@ export const SettingsPage: React.FC = () => {
             <div className="p-6 rounded-2xl bg-[#161b22]/80 border border-white/10 shadow-xl backdrop-blur-md">
               <h2 className="text-sm font-bold text-white flex items-center gap-2 mb-4">
                 <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                无损剪辑保全铁律准则
+                无损剪辑边界
               </h2>
 
               <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-xs text-emerald-200 space-y-2">
                 <div className="font-bold flex items-center gap-1.5 text-emerald-300">
-                  <Check className="w-4 h-4" /> 关键帧保全（绝不多删一帧正片）已锁定开启
+                  <Check className="w-4 h-4" /> 保全所选片段
                 </div>
                 <p className="text-zinc-300 leading-relaxed">
-                  系统采用向左吸附前向关键帧（Floor to Keyframe）算法。虽然会在开头多留零点几秒，但彻底杜绝正片开头被截断，并保证从完整的 I 帧起播，播放不卡顿、不花屏。
+                  起点会对齐到该处或之前的关键帧，片尾也可能多留一些。多留多久取决于素材。需要按所选画面开始和结束时，请选“精确导出”。
                 </p>
               </div>
 

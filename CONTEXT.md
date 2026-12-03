@@ -63,7 +63,7 @@
 ## Management & Execution Concepts
 
 ### Media Cutting Engine
-负责后台执行 Retention Plan 的处理模块，协调媒体处理、产物发布与执行状态。支持队列调度级暂停（暂停后当前处理中的单任务继续完成，排队任务暂不派发）与任务中断停止（终止底层媒体进程并回收未完成临时切片与半成品）。实现入口与队列边界见[模块与契约](docs/架构.md#模块与契约)。
+串行执行已保存方案的后台模块，协调媒体处理、产物发布与执行状态。暂停作用于队列派发，停止作用于任务执行。操作效果见[暂停、停止与恢复](docs/架构.md#暂停停止与恢复)。
 避免：Export queue、worker thread、task runner、ffmpeg wrapper。
 
 ### Plan Manager
@@ -90,19 +90,19 @@ Data Directory 中的运行配置，管理工具、执行与通知等设置；�
 启动时没有有效数据目录绑定而出现的初始化流程，引导用户选择或建立 Data Directory。
 
 ### Standalone Portable Executable
-无需安装的便携目录发行方式，由根启动器、工作区指针与完整运行目录共同组成；不能仅复制一个启动文件。它不承诺固定启动耗时。
+无需安装的便携目录发行方式。启动器与运行目录需要一起解压使用，个人数据目录在桌面首次启动时选择。交付内容与绑定方式见[首次运行](README.md#首次运行)。
 避免：Green package、installer package、single-file SFX。
 
 ### Execution Status
-方案持久保存的执行阶段：`ready` 未提交，`queued` 已接受并等待，`processing` 后台处理中，`completed` 处理完成并记录产物或整片压缩的跳过原因，`failed` 执行失败或上次中断、可重试。手动停止正在处理的任务或移出队列时，安全清理中间产物并恢复为 `ready`，不新增取消专用持久状态。状态与恢复操作的实现边界见[模块与契约](docs/架构.md#模块与契约)。
+方案持久保存的执行阶段。`ready` 表示待执行，`queued` 表示已接受并等待，`processing` 表示后台处理中，`completed` 记录已发布的成品或整片压缩的跳过原因，`failed` 记录执行失败、清理失败或上次执行中断。手动停止后的状态与保存重试见[暂停、停止与恢复](docs/架构.md#暂停停止与恢复)。
 避免：Run state、task progress、finish flag。
 
 ### Execution Progress
-单次执行的当前处理阶段与整项完成比例，是临时运行信息，与 Execution Status、播放准备进度和剩余时间估算不同。只有产物发布和完成状态保存均成功时才达到 100%，失败或重试不是完成。
+单次执行的当前处理阶段与整项完成比例，属于临时运行信息。方案中心对已发布并保存的成品显示“已完成 · 100%”，整片压缩跳过时显示“已跳过”和原因。
 避免：Preview progress、segment progress、elapsed-time ratio。
 
 ### Compression Preset
-智能降码使用的编码参数组合，包含质量、尺寸与编码器选择；预设和自定义参数以 [compressPresets](src/shared/compressPresets.ts) 为准。精确导出不借用此概念描述其边界策略。
+智能降码和整片压缩可选用的一组编码参数。预设定义见 [compressPresets](src/shared/compressPresets.ts)。需要按原片百分比估算体积时，查[目标体积与跳过发布](docs/架构.md#目标体积与跳过发布)。
 避免：Transcode profile、export preset、quality mode。
 
 ### Batch Compression
