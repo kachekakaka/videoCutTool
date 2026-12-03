@@ -1,10 +1,12 @@
 # 只清理本模块登记的自产资产；不按目录名猜测归属。
 $script:ArtifactUtf8 = [Text.UTF8Encoding]::new($false)
+$script:PortableMembers = @('app', 'VideoCutTool.exe', 'VideoCutTool-cli.exe')
 if (-not ('VctArtifactFile' -as [type])) {
   Add-Type -TypeDefinition @'
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Win32.SafeHandles;
 public static class VctArtifactFile {
   [StructLayout(LayoutKind.Sequential)] struct Info {
@@ -17,14 +19,62 @@ public static class VctArtifactFile {
       return info.Volume.ToString("x8")+":"+info.IndexHigh.ToString("x8")+info.IndexLow.ToString("x8");
     }
   }
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  static extern SafeFileHandle CreateFile(string path, uint access, FileShare share, IntPtr security, FileMode mode, uint flags, IntPtr template);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, StringBuilder result, uint capacity, uint flags);
+  static string FileSystemPath(string path) {
+    if (!path.StartsWith(@"\\?\", StringComparison.Ordinal) && !path.StartsWith(@"\\.\", StringComparison.Ordinal)) return path;
+    string name = path.Substring(4);
+    if (name.StartsWith(@"UNC\", StringComparison.OrdinalIgnoreCase)) return @"\\" + name.Substring(4);
+    if (name.Length >= 3 && name[1] == ':' && name[2] == '\\') return name;
+    throw new IOException("请使用盘符或 UNC 共享的文件路径：" + path);
+  }
+  // 输出或原候选可以不存在。通过最近的现存祖先识别短文件名和盘符别名。
+  public static string FullPath(string path) {
+    string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(FileSystemPath(path)));
+    if (!Directory.Exists(full) && !File.Exists(full)) {
+      string parent = Path.GetDirectoryName(full);
+      return parent == null ? full : Path.Combine(FullPath(parent), Path.GetFileName(full));
+    }
+    const uint backupSemantics = 0x02000000; // 允许打开目录句柄，只读取路径信息。
+    using (var handle = CreateFile(full, 0, FileShare.ReadWrite | FileShare.Delete, IntPtr.Zero, FileMode.Open, backupSemantics, IntPtr.Zero)) {
+      if (handle.IsInvalid) throw new System.ComponentModel.Win32Exception();
+      var result = new StringBuilder(32768);
+      uint length = GetFinalPathNameByHandle(handle, result, (uint)result.Capacity, 0);
+      if (length == 0 || length >= result.Capacity) throw new System.ComponentModel.Win32Exception();
+      return FileSystemPath(result.ToString());
+    }
+  }
+  public static bool ContentEquals(Stream original, Stream packed) {
+    var left = new byte[81920];
+    var right = new byte[left.Length];
+    int count;
+    while ((count = original.Read(left, 0, left.Length)) > 0) {
+      int filled = 0;
+      while (filled < count) {
+        int n = packed.Read(right, filled, count - filled);
+        if (n == 0) return false;
+        filled += n;
+      }
+      if (!left.AsSpan(0, count).SequenceEqual(right.AsSpan(0, count))) return false;
+    }
+    return packed.ReadByte() == -1;
+  }
 }
 '@
 }
 
+function Get-ArtifactRegistryContext([string]$Temporary) {
+  @{ Temporary=$Temporary; Registry=(Join-Path $Temporary '.artifact-maintenance') }
+}
 function Get-ArtifactContext([string]$Repository) {
   $repo = [IO.Path]::GetFullPath($Repository)
   $temporary = [IO.Path]::GetFullPath((Join-Path $repo '../videoCutTool_tmp'))
-  @{ Repository=$repo; Temporary=$temporary; Release=(Join-Path $repo 'release'); Registry=(Join-Path $temporary '.artifact-maintenance') }
+  $ctx = Get-ArtifactRegistryContext $temporary
+  $ctx.Repository = $repo
+  $ctx.Release = Join-Path $repo 'release'
+  $ctx
 }
 function Assert-ArtifactPath([string]$Path, [string]$Root) {
   $target = [IO.Path]::GetFullPath($Path)
@@ -56,18 +106,29 @@ function Write-ArtifactJson([string]$Path, $Value) {
 function Use-ArtifactLock($Context, [scriptblock]$Work) {
   New-Item -ItemType Directory -Path $Context.Registry -Force | Out-Null
   $lock = Assert-ArtifactPath (Join-Path $Context.Registry 'maintenance.lock') $Context.Temporary
-  $token = [guid]::NewGuid().ToString('N')
-  if (Test-Path -LiteralPath $lock) {
-    $old = [IO.File]::ReadAllText($lock) | ConvertFrom-Json
-    if (-not $old.token -or -not $old.pid -or (Get-Process -Id $old.pid -ErrorAction SilentlyContinue)) { throw '产物维护正在运行，或锁归属不明' }
-    $again = [IO.File]::ReadAllText($lock) | ConvertFrom-Json
-    if ($again.token -ne $old.token) { throw '产物维护锁已变化' }
-    Remove-Item -LiteralPath $lock -Force
+  try {
+    # 始终持有排他读写句柄。打开并接管遗留锁是同一次操作。
+    $handle = [IO.File]::Open($lock, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Delete)
+  } catch [IO.IOException] {
+    if (($_.Exception.GetBaseException().HResult -band 0xffff) -in @(32, 33, 303)) { throw '产物维护锁已被占用' }
+    throw
   }
-  $handle = [IO.File]::Open($lock,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
-  try { $bytes=$script:ArtifactUtf8.GetBytes((@{pid=$PID;token=$token}|ConvertTo-Json -Compress));$handle.Write($bytes);$handle.Flush() } finally { $handle.Dispose() }
-  try { & $Work } finally {
-    if (Test-Path -LiteralPath $lock) { $owner=[IO.File]::ReadAllText($lock)|ConvertFrom-Json; if ($owner.token -eq $token) { Remove-Item -LiteralPath $lock -Force } }
+  $claimed = $false
+  try {
+    if ($handle.Length) {
+      $reader = [IO.StreamReader]::new($handle, $script:ArtifactUtf8, $true, 1024, $true)
+      try { $owner = $reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop } finally { $reader.Dispose() }
+      if (-not $owner.token -or -not $owner.pid -or (Get-Process -Id $owner.pid -ErrorAction SilentlyContinue)) { throw '产物维护锁已被占用，或归属不明' }
+    }
+    $claimed = $true
+    $bytes = $script:ArtifactUtf8.GetBytes((@{pid=$PID;token=[guid]::NewGuid().ToString('N')} | ConvertTo-Json -Compress))
+    $handle.Position = 0
+    $handle.SetLength(0)
+    $handle.Write($bytes)
+    $handle.Flush()
+    & $Work
+  } finally {
+    try { if ($claimed) { [IO.File]::Delete($lock) } } finally { $handle.Dispose() }
   }
 }
 function Get-ArtifactFiles([string]$Root, [string[]]$Members=@(),[switch]$AllowMedia) {
@@ -75,6 +136,7 @@ function Get-ArtifactFiles([string]$Root, [string[]]$Members=@(),[switch]$AllowM
   $targets = if ($Members.Count) { @($Members | ForEach-Object { Join-Path $Root $_ }) } else { @($Root) }
   foreach ($target in $targets) {
     $items = @(Get-Item -LiteralPath $target -Force -ErrorAction Stop)
+    if ($items[0].Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "产物含链接：$target" }
     if ($items[0].PSIsContainer) { $items = @(Get-ChildItem -LiteralPath $target -Recurse -Force -ErrorAction Stop) }
     foreach ($item in $items) {
       if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "产物含链接：$($item.FullName)" }
@@ -105,6 +167,27 @@ function Get-ArtifactEvidenceDirectories($Context,$Records) {
   # 已回收素材的登记也继续保护其验收目录；无法核对时停止清理。
   @($Records|Where-Object {$_.evidence}|ForEach-Object {Assert-ArtifactPath $_.evidence $Context.Temporary})
 }
+function Get-PortableProgramFiles($Files) {
+  $program = @{}
+  foreach ($name in $Files.Keys) {
+    if ($name -in $script:PortableMembers -or $name -match '^app[\\/]') { $program[$name] = $Files[$name] }
+  }
+  $program
+}
+function Assert-ArtifactFilesMatch($Expected, $Actual, [switch]$SizeOnly) {
+  foreach ($name in $Expected.Keys) {
+    if (-not $Actual.ContainsKey($name)) { throw "产物缺少文件：$name" }
+    $before = $Expected[$name]
+    $now = $Actual[$name]
+    if ($now.bytes -ne $before.bytes -or (-not $SizeOnly -and ($now.ticks -ne $before.ticks -or $now.identity -ne $before.identity))) {
+      throw "产物文件已变化：$name"
+    }
+  }
+  if ($Actual.Count -ne $Expected.Count) {
+    $extra = $Actual.Keys | Where-Object { -not $Expected.ContainsKey($_) } | Select-Object -First 1
+    throw "产物中有未登记的文件：$extra"
+  }
+}
 function Assert-PortableSnapshot($Context,$Record,[string[]]$EvidenceDirectories) {
   $allowed=if($Record.kind -eq 'release'){$Context.Release}else{$Context.Temporary}
   $root=Assert-ArtifactPath $Record.root $allowed
@@ -116,8 +199,7 @@ function Assert-PortableSnapshot($Context,$Record,[string[]]$EvidenceDirectories
     $name=$required.Replace('/',[IO.Path]::DirectorySeparatorChar)
     if(-not $actual.ContainsKey($name) -or $actual[$name].bytes -le 0){throw "保留副本缺少有效文件：$name"}
   }
-  if(-not $Record.files -or $actual.Count -ne $Record.files.Count){throw '保留副本条目有增减'}
-  foreach($name in $actual.Keys){if(-not $Record.files.ContainsKey($name) -or $actual[$name].bytes -ne $Record.files[$name].bytes -or $actual[$name].ticks -ne $Record.files[$name].ticks -or $actual[$name].identity -ne $Record.files[$name].identity){throw "保留副本已变化：$name"}}
+  Assert-ArtifactFilesMatch $Record.files $actual
   if($Record.kind -eq 'release'){
     if(-not $Record.zip -or -not $Record.zipStamp){throw '保留发布副本缺少 ZIP 登记'}
     $zip=Assert-ArtifactPath $Record.zip $Context.Release
@@ -173,18 +255,92 @@ function Complete-PortableArtifact([string]$Repository,[string]$Id,[bool]$Succee
 function Register-CurrentPortable([string]$Repository,[string]$CandidateId,[string]$PreviousPath) {
   $ctx=Get-ArtifactContext $Repository
   Use-ArtifactLock $ctx {
-    $records=@(Read-ArtifactRecords $ctx)
-    $candidate=@($records | Where-Object id -EQ $CandidateId)[0]
-    if (-not $candidate -or $candidate.state -ne 'ready') { throw '候选尚未验证' }
-    $current=@($records | Where-Object {$_.kind -eq 'current' -and $_.pinned -and $_.root -eq $ctx.Release})
-    foreach ($old in $current) {
-      $old.root=Assert-ArtifactPath $PreviousPath $ctx.Temporary; $old.kind='candidate';$old.pinned=$false
-      # 只迁移已有登记；没有登记的历史 previous 不自动认领。
-      Save-ArtifactRecord $ctx $old
+    Set-CurrentPortableRecord $ctx $CandidateId $PreviousPath
+  }
+}
+# 调用方持有维护锁；构建脚本把文件切换和这里的登记作为一次操作。
+function Set-CurrentPortableRecord($Context, [string]$CandidateId, [string]$PreviousPath) {
+  $records = @(Read-ArtifactRecords $Context)
+  $candidate = @($records | Where-Object id -EQ $CandidateId)[0]
+  if (-not $candidate -or $candidate.kind -ne 'candidate' -or $candidate.state -ne 'ready' -or $candidate.verified -ne $true) { throw '候选尚未验证' }
+  $files = Get-ArtifactFiles $Context.Release $script:PortableMembers
+  # 同卷移动保留文件标识和修改时间，登记前仍应能与原候选逐项对应。
+  Assert-ArtifactFilesMatch (Get-PortableProgramFiles $candidate.files) $files
+  $saved = [Collections.Generic.List[hashtable]]::new()
+  try {
+    foreach ($old in @($records | Where-Object { $_.kind -eq 'current' -and $_.pinned -and $_.root -eq $Context.Release })) {
+      $backup = @{} + $old
+      $backup.root = Assert-ArtifactPath $PreviousPath $Context.Temporary
+      $backup.kind = 'candidate'
+      $backup.pinned = $false
+      Save-ArtifactRecord $Context $backup
+      $saved.Add($old)
     }
-    $candidate.state='transferred'; Save-ArtifactRecord $ctx $candidate
-    $new=@{version=1;id=[guid]::NewGuid().ToString();root=$ctx.Release;kind='current';state='ready';owner=0;created=$candidate.created;completed=[DateTime]::UtcNow.Ticks;files=(Get-ArtifactFiles $ctx.Release @('app','VideoCutTool.exe','VideoCutTool-cli.exe'));pinned=$true;sourceId=$CandidateId}
-    Save-ArtifactRecord $ctx $new
+    $transferred = @{} + $candidate
+    $transferred.state = 'transferred'
+    Save-ArtifactRecord $Context $transferred
+    $saved.Add($candidate)
+    $new = @{version=1;id=[guid]::NewGuid().ToString();root=$Context.Release;kind='current';state='ready';owner=0;created=$candidate.created;completed=[DateTime]::UtcNow.Ticks;files=$files;pinned=$true;sourceId=$CandidateId}
+    Save-ArtifactRecord $Context $new
+  } catch {
+    $reason = $_.Exception.Message
+    foreach ($original in $saved) { Save-ArtifactRecord $Context $original }
+    throw "正式版登记写入失败：$reason"
+  }
+}
+function Install-PortableCandidate([string]$Repository, [string]$CandidateId) {
+  $ctx = Get-ArtifactContext $Repository
+  Use-ArtifactLock $ctx {
+    $records = @(Read-ArtifactRecords $ctx)
+    $candidate = @($records | Where-Object id -EQ $CandidateId)[0]
+    if ($candidate.kind -ne 'candidate' -or $candidate.state -ne 'ready' -or -not $candidate.verified) { throw "候选尚未就绪：$CandidateId" }
+    Assert-PortableSnapshot $ctx $candidate @(Get-ArtifactEvidenceDirectories $ctx $records)
+    $targetApp = Assert-ArtifactPath (Join-Path $ctx.Release 'app') $ctx.Release
+    foreach ($name in @('workspace.json', 'config.json')) {
+      $pointer = Join-Path $ctx.Release $name
+      if (Test-Path -LiteralPath $pointer) {
+        $data = [IO.File]::ReadAllText($pointer) | ConvertFrom-Json
+        if ($data.dataDirectory) {
+          $dataPath = [IO.Path]::GetFullPath($data.dataDirectory)
+          if ($dataPath -eq $targetApp -or $dataPath.StartsWith($targetApp + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw "工作数据位于 app 内，替换前需将其迁出。候选包保留：$($candidate.root)"
+          }
+        }
+      }
+    }
+    $launchers = @((Join-Path $ctx.Release 'VideoCutTool.exe'), (Join-Path $ctx.Release 'VideoCutTool-cli.exe'))
+    $occupied = Get-Process -ErrorAction SilentlyContinue | Where-Object {
+      try { $_.Path -and ($_.Path -in $launchers -or $_.Path.StartsWith($targetApp + '\', [StringComparison]::OrdinalIgnoreCase)) } catch { $false }
+    }
+    if ($occupied) { throw "旧版本正在运行。候选包保留：$($candidate.root)" }
+    $backup = Assert-ArtifactPath (Join-Path $candidate.root 'previous') $candidate.root
+    $null = [IO.Directory]::CreateDirectory($ctx.Release)
+    New-Item -ItemType Directory -Path $backup -ErrorAction Stop | Out-Null
+    $moves = [Collections.Generic.List[object]]::new()
+    try {
+      foreach ($name in $script:PortableMembers) {
+        $from = Assert-ArtifactPath (Join-Path $ctx.Release $name) $ctx.Release
+        if (Test-Path -LiteralPath $from) {
+          $to = Assert-ArtifactPath (Join-Path $backup $name) $backup
+          Move-Item -LiteralPath $from -Destination $to -ErrorAction Stop
+          $moves.Add(@{ From=$from; To=$to })
+        }
+      }
+      foreach ($name in $script:PortableMembers) {
+        $from = Assert-ArtifactPath (Join-Path $candidate.root $name) $candidate.root
+        $to = Assert-ArtifactPath (Join-Path $ctx.Release $name) $ctx.Release
+        Move-Item -LiteralPath $from -Destination $to -ErrorAction Stop
+        $moves.Add(@{ From=$from; To=$to })
+      }
+      Set-CurrentPortableRecord $ctx $CandidateId $backup
+    } catch {
+      $reason = $_.Exception.Message
+      $moves.Reverse()
+      foreach ($move in $moves) { Move-Item -LiteralPath $move.To -Destination $move.From -ErrorAction Stop }
+      [IO.Directory]::Delete($backup, $false)
+      throw "正式版切换失败，已回滚程序文件：$reason"
+    }
+    $backup
   }
 }
 function Register-PortableRelease([string]$Repository,[string]$CandidateId,[string]$Directory,[string]$Zip,[switch]$Verified,[switch]$Keep) {
@@ -196,9 +352,8 @@ function Register-PortableRelease([string]$Repository,[string]$CandidateId,[stri
     $dir=Assert-ArtifactPath $Directory $ctx.Release; $zipPath=Assert-ArtifactPath $Zip $ctx.Release
     if ([IO.Path]::GetDirectoryName($dir) -ne $ctx.Release -or [IO.Path]::GetDirectoryName($zipPath) -ne $ctx.Release -or [IO.Path]::GetExtension($zipPath) -ne '.zip') { throw '发布副本必须直接位于 release 内' }
     $files=Get-ArtifactFiles $dir
-    $expected=@{}; foreach($name in $source.files.Keys){if($name -in @('VideoCutTool.exe','VideoCutTool-cli.exe') -or $name -match '^app[\\/]'){$expected[$name]=$source.files[$name]}}
-    if ($files.Count -ne $expected.Count) { throw '发布目录条目与候选不一致' }
-    foreach($name in $files.Keys){ if(-not $expected.ContainsKey($name) -or $files[$name].bytes -ne $expected[$name].bytes){throw "发布文件与候选不一致：$name"} }
+    $expected=Get-PortableProgramFiles $source.files
+    Assert-ArtifactFilesMatch $expected $files -SizeOnly
     $archive=[IO.Compression.ZipFile]::OpenRead($zipPath)
     try {
       $entries=@($archive.Entries|Where-Object {$_.Name})
@@ -209,6 +364,130 @@ function Register-PortableRelease([string]$Repository,[string]$CandidateId,[stri
     if(@(Read-ArtifactRecords $ctx|Where-Object {$_.state -ne 'deleted' -and ($_.root -eq $dir -or $_.zip -eq $zipPath)}).Count){throw '该发布副本已经登记'}
     $record=@{version=1;id=[guid]::NewGuid().ToString();root=$dir;zip=$zipPath;zipStamp=@{bytes=(Get-Item -LiteralPath $zipPath).Length;ticks=(Get-Item -LiteralPath $zipPath).LastWriteTimeUtc.Ticks;identity=[VctArtifactFile]::Identity($zipPath)};kind='release';state='ready';owner=0;created=[DateTime]::UtcNow.Ticks;files=$files;pinned=[bool]$Keep;sourceId=$CandidateId}
     Save-ArtifactRecord $ctx $record
+  }
+}
+function Resolve-PortableZipPath([string]$Path) {
+  $absolute = [IO.Path]::GetFullPath($Path)
+  $null = Assert-ArtifactPath $absolute ([IO.Path]::GetPathRoot($absolute))
+  [VctArtifactFile]::FullPath($absolute)
+}
+function Get-PortableZipSource($Context, $Records, [string]$CandidatePath) {
+  $candidates = @($Records | Where-Object { $_.kind -eq 'candidate' -and [VctArtifactFile]::FullPath($_.root) -eq $CandidatePath })
+  if ($candidates.Count -ne 1 -or $candidates[0].verified -ne $true) { throw "找不到唯一的合格候选登记：$CandidatePath" }
+  $candidate = $candidates[0]
+  $program = Get-PortableProgramFiles $candidate.files
+  $root = $CandidatePath
+  if ($candidate.state -eq 'ready') {
+    $snapshot = @{} + $candidate
+    $snapshot.root = Resolve-PortableZipPath $candidate.root
+    Assert-PortableSnapshot $Context $snapshot @(Get-ArtifactEvidenceDirectories $Context $Records)
+  } elseif ($candidate.state -in @('transferred', 'deleted')) {
+    $current = @($Records | Where-Object {
+      $_.kind -eq 'current' -and $_.state -eq 'ready' -and $_.pinned -and $_.sourceId -eq $candidate.id
+    })
+    if ($current.Count -ne 1) { throw "当前正式版与指定候选来源不匹配：$($candidate.id)" }
+    $installed = $current[0]
+    $root = Resolve-PortableZipPath $installed.root
+    $workspace = Get-ArtifactContext ([IO.Path]::GetDirectoryName($root))
+    if ($workspace.Temporary -ne $Context.Temporary -or $workspace.Release -ne $root) { throw "正式目录与候选登记位置不匹配：$root" }
+    $owners = @($Records | Where-Object { $_.kind -eq 'current' -and $_.state -eq 'ready' -and [VctArtifactFile]::FullPath($_.root) -eq $root })
+    if ($owners.Count -ne 1) { throw "正式目录有多个就绪登记：$($installed.root)" }
+    $null = Assert-ArtifactPath $root $workspace.Repository
+    Assert-ArtifactFilesMatch $program $installed.files
+    Assert-ArtifactFilesMatch $installed.files (Get-ArtifactFiles $root $script:PortableMembers)
+    $program = $installed.files
+  } else {
+    throw "候选不能用于打包，当前登记状态为 $($candidate.state)：$CandidatePath"
+  }
+  [pscustomobject]@{ CandidateId=$candidate.id; Root=$root; Files=$program }
+}
+
+function Assert-PortableZipDestination([string]$Path, $Records) {
+  $volume = [IO.Path]::GetPathRoot($Path)
+  $Path = Assert-ArtifactPath $Path $volume
+  if ($Path.Substring($volume.Length).Contains(':')) { throw "ZIP 目标必须是普通文件路径：$Path" }
+  # 候选登记可能缺失或损坏。仅凭构建专用路径即可保护本工作区和其他工作区的候选。
+  if ($Path -match '\\videoCutTool_tmp\\portable-[a-f0-9]{32}(?:\\|$)') {
+    throw "ZIP 输出必须位于候选程序目录之外：$Path"
+  }
+  foreach ($record in $Records) {
+    $roots = switch ($record.kind) {
+      'candidate' { $record.root }
+      'release' { $record.root }
+      'current' { foreach ($member in $script:PortableMembers) { Join-Path $record.root $member } }
+    }
+    foreach ($root in $roots) {
+      $protectedRoot = [VctArtifactFile]::FullPath($root)
+      if ($Path -eq $protectedRoot -or $Path.StartsWith($protectedRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "ZIP 输出必须位于已登记的程序目录之外：$protectedRoot"
+      }
+    }
+  }
+}
+
+function Assert-PortableZipContents([string]$Path, $Source) {
+  $archive = [IO.Compression.ZipFile]::OpenRead($Path)
+  try {
+    if ($archive.Entries.Count -ne $Source.Files.Count) { throw 'ZIP 文件数与候选不一致' }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $archive.Entries) {
+      $name = $entry.FullName.Replace('/', '\')
+      if (-not $seen.Add($name) -or -not $Source.Files.ContainsKey($name) -or $entry.Length -ne $Source.Files[$name].bytes) {
+        throw "ZIP 文件条目与候选不一致：$name"
+      }
+      $original = [IO.File]::OpenRead((Join-Path $Source.Root $name))
+      try {
+        $packed = $entry.Open()
+        try {
+          if (-not [VctArtifactFile]::ContentEquals($original, $packed)) { throw "ZIP 文件内容与候选不一致：$name" }
+        } finally { $packed.Dispose() }
+      } finally { $original.Dispose() }
+    }
+  } finally { $archive.Dispose() }
+}
+
+function Export-PortableZip([string]$CandidatePath, [string]$ZipPath) {
+  $candidateRoot = Resolve-PortableZipPath $CandidatePath
+  $temporaryRoot = [IO.Path]::GetDirectoryName($candidateRoot)
+  if ([IO.Path]::GetFileName($candidateRoot) -notmatch '^portable-[a-f0-9]{32}$' -or [IO.Path]::GetFileName($temporaryRoot) -ne 'videoCutTool_tmp') {
+    throw "请指定构建时的原候选目录：$CandidatePath"
+  }
+  $ctx = Get-ArtifactRegistryContext $temporaryRoot
+  $null = Assert-ArtifactPath $candidateRoot $ctx.Temporary
+  $null = Assert-ArtifactPath $ctx.Registry $ctx.Temporary
+  if (-not [IO.Directory]::Exists($ctx.Registry)) { throw "找不到构建时的产物登记目录：$($ctx.Registry)" }
+  $target = Resolve-PortableZipPath $ZipPath
+  if ([IO.Path]::GetExtension($target) -ne '.zip') { throw "请指定扩展名为 .zip 的目标文件：$target" }
+  $directory = [IO.Path]::GetDirectoryName($target)
+  $draft = Join-Path $directory ('.portable-' + [guid]::NewGuid().ToString('N') + '.partial')
+
+  Use-ArtifactLock $ctx {
+    $records = @(Read-ArtifactRecords $ctx)
+    $source = Get-PortableZipSource $ctx $records $candidateRoot
+    Assert-PortableZipDestination $target $records
+    Assert-PortableZipDestination $draft $records
+    if (Test-Path -LiteralPath $target) { throw "ZIP 目标已存在：$target" }
+    $null = [IO.Directory]::CreateDirectory($directory)
+    $stream = [IO.File]::Open($draft, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+      try {
+        $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create, $true)
+        try {
+          foreach ($name in ($source.Files.Keys | Sort-Object)) {
+            $file = Join-Path $source.Root $name
+            $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file, $name.Replace('\', '/'))
+          }
+        } finally { $archive.Dispose() }
+      } finally { $stream.Dispose() }
+      Assert-PortableZipContents $draft $source
+      $confirmed = Get-PortableZipSource $ctx @(Read-ArtifactRecords $ctx) $candidateRoot
+      if ($confirmed.CandidateId -ne $source.CandidateId -or $confirmed.Root -ne $source.Root) { throw '打包期间候选来源已变化' }
+      Assert-ArtifactFilesMatch $source.Files $confirmed.Files
+      [IO.File]::Move($draft, $target)
+    } finally {
+      if ([IO.File]::Exists($draft)) { [IO.File]::Delete($draft) }
+    }
+    [pscustomobject]@{ CandidateId=$source.CandidateId; Source=$source.Root; Zip=$target; FileCount=$source.Files.Count }
   }
 }
 function Register-VerificationArtifact([string]$Repository,[string]$Path,[string[]]$Files,[string]$EvidenceDirectory) {
