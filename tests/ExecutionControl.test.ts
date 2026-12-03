@@ -13,6 +13,8 @@ import type { PlanRecord } from '../src/shared/types';
 import { caseDirectory } from './caseDirectory';
 import { ProcessingRuntime } from '../src/main/services/ProcessingRuntime';
 import { ConfigService } from '../src/main/services/ConfigService';
+import { BatchCompressionService } from '../src/main/services/BatchCompressionService';
+import { FileAccessRegistry } from '../src/main/services/IpcSecurity';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -98,6 +100,154 @@ afterEach(() => {
 });
 
 describe('任务执行停止、队列暂停与手动优先调度 (ExecutionControl)', () => {
+  it('移出补偿和快照都补写成功后，重启仍恢复原顺序与优先项', async () => {
+    const ctx = await createFixture();
+    const { engine, planManager: plans } = ctx;
+    const ids = ['first', 'target', 'last'];
+    const expected = { queuePaused: true, queuedIds: ids, priorityPlanId: 'target' };
+    const disk = async () => JSON.parse(await fs.promises.readFile(path.join(ctx.plansDir, 'target.json'), 'utf8'));
+    let restarted: ProcessingRuntime | undefined;
+    try {
+      await plans.pauseQueue();
+      for (const id of ids) {
+        await plans.savePlan(ctx.makeRecord(id, id));
+        expect((await plans.executePlan(id)).success).toBe(true);
+      }
+      engine.initQueueState(true, 'target', ids);
+      await plans.saveQueueState(expected);
+      const snapshot = vi.spyOn(plans, 'saveQueueState').mockRejectedValue(new Error('快照不可写'));
+      const save = PlanRecordStore.prototype.save;
+      const record = vi.spyOn(PlanRecordStore.prototype, 'save').mockImplementation(function (this: PlanRecordStore, value) {
+        if (value.id === 'target' && value.status === 'queued') return Promise.reject(new Error('排队记录不可写'));
+        return save.call(this, value);
+      });
+      expect(await engine.cancelQueuedPlan('target')).toMatchObject({ success: false, message: expect.stringContaining('移出队列失败') });
+      expect(await disk()).toMatchObject({ status: 'ready' });
+      await expect(engine.retryPendingWrites()).rejects.toThrow('排队记录不可写');
+      expect(engine.getState()).toMatchObject({ ...expected, storageError: expect.any(String) });
+      record.mockRestore();
+      await expect(engine.retryPendingWrites()).rejects.toThrow('快照不可写');
+      expect(engine.getState().storageError).toBeTruthy();
+      snapshot.mockRestore();
+      await engine.retryPendingWrites();
+      expect(engine.getState().storageError).toBeFalsy();
+      expect(await disk()).toMatchObject({ status: 'queued' });
+      expect(JSON.parse(await fs.promises.readFile(path.join(ctx.directory, 'queue_state.json'), 'utf8'))).toMatchObject(expected);
+      await ctx.cleanup();
+      restarted = new ProcessingRuntime({ config: new ConfigService(ctx.directory), registryDirectory: ctx.registry, startupPolicy: 'restore' });
+      await restarted.startRestoredQueue();
+      expect(restarted.engine.getState()).toMatchObject(expected);
+      expect((await restarted.plans.details()).issues).toEqual([]);
+      expect((await restarted.engine.cancelQueuedPlan('target')).success).toBe(true);
+      expect(await disk()).toMatchObject({ status: 'ready' });
+    } finally { if (restarted) await restarted.close(); else await ctx.cleanup(); }
+  });
+  it.each(['单项', '批量'])('%s提交检查素材时保存新设置，旧请求不能覆盖编辑', async mode => {
+    const ctx = await createFixture();
+    const { planManager: plans, source } = ctx;
+    const entered = deferred<void>(), proceed = deferred<void>();
+    try {
+      const files = new FileAccessRegistry();
+      const editor = new BatchCompressionService(new ConfigService(ctx.directory), plans, files);
+      await files.authorize(source);
+      await plans.pauseQueue();
+      const request = { id: 'edited', sourcePath: source, title: '原方案', compress: { enabled: true, preset: 'balanced' as const }, stripOriginalCover: true };
+      const old = await editor.save(request);
+      await editor.save({ ...request, id: 'next', title: '后续方案' });
+      const access = fs.promises.access.bind(fs.promises);
+      vi.spyOn(fs.promises, 'access').mockImplementation(async (file, flag) => {
+        if (file === old.sourcePath) { entered.resolve(); await proceed.promise; }
+        return access(file, flag);
+      });
+      const submitting = mode === '单项' ? plans.executePlan(old.id)
+        : plans.applyBatch({ ids: [old.id, 'next'], filter: 'ready', generation: plans.beginBatch(), action: 'execute' });
+      await entered.promise;
+      const edited = await editor.save({ ...request, title: '新方案', expectedUpdatedAt: old.updatedAt, compress: { enabled: true, preset: 'high_quality' } });
+      proceed.resolve();
+      const result = await submitting;
+      if ('items' in result) expect(result.items).toEqual([
+        { id: old.id, outcome: 'skipped', reason: expect.stringContaining('方案已更新') }, { id: 'next', outcome: 'success' },
+      ]);
+      else expect(result).toMatchObject({ success: false, message: expect.stringContaining('方案已更新') });
+      const queue = mode === '单项' ? [] : ['next'];
+      expect(ctx.engine.getState().queuedIds).toEqual(queue);
+      const disk = () => fs.promises.readFile(path.join(ctx.plansDir, old.id + '.json'), 'utf8').then(JSON.parse);
+      expect(await disk()).toMatchObject({ title: '新方案', status: 'ready', compress: edited.compress });
+      expect((await plans.executePlan(old.id)).success).toBe(true);
+      expect(ctx.engine.getState().queuedIds).toEqual([...queue, old.id]);
+      await expect(editor.save({ ...request, expectedUpdatedAt: (await plans.getPlan(old.id))!.updatedAt })).rejects.toThrow(/排队/);
+      expect(await disk()).toMatchObject({ title: '新方案', status: 'queued', compress: edited.compress });
+    } finally { proceed.resolve(); await ctx.cleanup(); }
+  });
+
+  it.each(['重试期间移出', '全部停止后重试'])('%s，较早的排队补写不能恢复已撤回的任务', async mode => {
+    const ctx = await createFixture();
+    const { engine, planManager: plans } = ctx;
+    const entered = deferred<void>(), proceed = deferred<void>();
+    try {
+      await plans.pauseQueue();
+      await plans.savePlan(ctx.makeRecord('target', '目标'));
+      await plans.executePlan('target');
+      await plans.finishWrites();
+      const save = PlanRecordStore.prototype.save;
+      const record = vi.spyOn(PlanRecordStore.prototype, 'save').mockImplementation(function (this: PlanRecordStore, value) {
+        if (value.status === 'queued') return Promise.reject(new Error('排队记录不可写'));
+        return save.call(this, value);
+      });
+      const snapshot = vi.spyOn(plans, 'saveQueueState').mockRejectedValue(new Error('快照不可写'));
+      expect((await engine.cancelQueuedPlan('target')).success).toBe(false);
+      snapshot.mockRestore();
+      record.mockRestore();
+      if (mode === '重试期间移出') {
+        vi.spyOn(PlanRecordStore.prototype, 'save').mockImplementation(async function (this: PlanRecordStore, value) {
+          if (value.status === 'queued') { entered.resolve(); await proceed.promise; }
+          return save.call(this, value);
+        });
+        const retry = engine.retryPendingWrites();
+        await entered.promise;
+        const removal = engine.cancelQueuedPlan('target');
+        proceed.resolve();
+        await retry;
+        expect((await removal).success).toBe(true);
+      } else {
+        expect((await engine.cancelAll()).dequeuedCount).toBe(1);
+        await engine.retryPendingWrites();
+      }
+      await plans.finishWrites();
+      expect(engine.getState().queuedIds).toEqual([]);
+      expect(engine.getState().storageError).toBeFalsy();
+      expect(JSON.parse(await fs.promises.readFile(path.join(ctx.plansDir, 'target.json'), 'utf8')).status).toBe('ready');
+      expect(JSON.parse(await fs.promises.readFile(path.join(ctx.directory, 'queue_state.json'), 'utf8')).queuedIds).toEqual([]);
+    } finally { proceed.resolve(); await ctx.cleanup(); }
+  });
+
+  it('压缩设置相同时，刷新磁盘记录与再次保存都允许原请求继续入队', async () => {
+    const ctx = await createFixture();
+    const { planManager: plans, source } = ctx;
+    const entered = deferred<void>(), proceed = deferred<void>();
+    try {
+      const files = new FileAccessRegistry();
+      const editor = new BatchCompressionService(new ConfigService(ctx.directory), plans, files);
+      await files.authorize(source);
+      await plans.pauseQueue();
+      const request = { id: 'same', sourcePath: source, title: '相同设置', stripOriginalCover: true,
+        compress: { enabled: true, preset: 'balanced' as const, crf: undefined } };
+      const saved = await editor.save(request);
+      const access = fs.promises.access.bind(fs.promises);
+      vi.spyOn(fs.promises, 'access').mockImplementation(async (file, flag) => {
+        if (file === source) { entered.resolve(); await proceed.promise; }
+        return access(file, flag);
+      });
+      const submitting = plans.executePlan(saved.id);
+      await entered.promise;
+      await plans.refreshPlans();
+      await editor.save({ ...request, expectedUpdatedAt: saved.updatedAt, compress: { preset: 'balanced', enabled: true } });
+      proceed.resolve();
+      expect(await submitting).toMatchObject({ success: true, queued: true });
+      expect(ctx.engine.getState().queuedIds).toEqual([saved.id]);
+    } finally { proceed.resolve(); await ctx.cleanup(); }
+  });
+
   it('派发中的一项继续运行，其余四项撤回；删除复核筛选并保留媒体文件', async () => {
     const ctx = await createFixture();
     const entered = deferred<void>(), finish = deferred<void>();

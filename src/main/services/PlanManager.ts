@@ -1,15 +1,23 @@
 import fs from 'fs';
 import path from 'path';
-import { PlanRecord, PlanChange, PlanListResult, PersistedQueueState, ExecutionCancelResult, ExecutionCancelAllResult } from '../../shared/types';
+import { CompressConfig, PlanRecord, PlanChange, PlanListResult, PersistedQueueState, ExecutionCancelResult, ExecutionCancelAllResult } from '../../shared/types';
 import { MediaCuttingEngine, PlanBusyError } from './MediaCuttingEngine';
 import { canApply, type PlanBatchRequest, type PlanBatchResult, type PlanFilter } from '../../shared/planBatch';
 import { KeyframeProber } from './KeyframeProber';
 import { PlanRecordStore } from './PlanRecordStore';
+import { plansDirectoryFor } from './ConfigService';
 import { randomUUID } from 'crypto';
 import { fileIdentityAsync } from './MediaTools';
 
 const stoppingMessage = '当前正在执行全部停止，未接受新任务';
 const obsoleteSubmission = '本批剩余提交已停止';
+
+function sameCompressionConfig(left?: CompressConfig, right?: CompressConfig): boolean {
+  if (!left || !right) return left === right;
+  // 保存到 JSON 后，未指定的可选参数会省略。刷新前后应按参数值比较。
+  const keys = Object.keys({ ...left, ...right }) as (keyof CompressConfig)[];
+  return keys.every(key => left[key] === right[key]);
+}
 
 export class PlanManager {
   private store: PlanRecordStore;
@@ -24,11 +32,10 @@ export class PlanManager {
   private listener?: (change: PlanChange) => void;
   private confirmations = new Map<string, { id: string; record: string; identity: string }>();
   readonly ready: Promise<void>;
-  constructor(directory: string, private engine: MediaCuttingEngine, private prober: KeyframeProber, private startupPolicy: 'restore' | 'new-only' = 'restore') {
-    const resolved = path.resolve(directory);
-    const plansDir = path.basename(resolved) === 'plans' ? resolved : path.join(resolved, 'plans');
-    this.store = new PlanRecordStore(plansDir);
-    this.queueStateFile = path.join(path.dirname(plansDir), 'queue_state.json');
+  constructor(dataDirectory: string, private engine: MediaCuttingEngine, private prober: KeyframeProber, private startupPolicy: 'restore' | 'new-only' = 'restore') {
+    const resolved = path.resolve(dataDirectory);
+    this.store = new PlanRecordStore(plansDirectoryFor(resolved));
+    this.queueStateFile = path.join(resolved, 'queue_state.json');
     this.ready = this.store.initialize().then(() => this.scan(true)).then(() => { this.initialized = true; });
     const indexes = prober.store;
     if (indexes) {
@@ -227,14 +234,22 @@ export class PlanManager {
     }
     await fs.promises.access(record.sourcePath);
     const accepted = await this.serial(async () => {
-      if (!saveContent && !this.records.has(record.id)) throw new PlanBusyError('方案已删除');
-      if (expected && (this.records.get(record.id)?.status !== expected || this.engine.isAccepted(record.id))) {
+      const current = this.records.get(record.id);
+      if (!saveContent && !current) throw new PlanBusyError('方案已删除');
+      if (expected && (current?.status !== expected || this.engine.isAccepted(record.id))) {
         throw new PlanBusyError('方案状态已变化');
       }
       if (this.deleting.has(record.id)) throw new Error('方案正在删除');
       if (this.prober.store && !record.compressionOnly) {
-        const current = this.records.get(record.id);
         if (!current || current.contentRevision !== record.contentRevision || current.sourceIdentity !== record.sourceIdentity) throw new Error('方案已变化，未执行旧内容，请重新回载');
+      }
+      if (record.compressionOnly && current) {
+        if (!current.compressionOnly || current.title !== record.title || current.sourcePath !== record.sourcePath
+          || current.outputDirectory !== record.outputDirectory || current.requestedOutputPath !== record.requestedOutputPath
+          || (current.stripOriginalCover !== false) !== (record.stripOriginalCover !== false) || !sameCompressionConfig(current.compress, record.compress)) {
+          throw new PlanBusyError('方案已更新，请重新执行');
+        }
+        record = current;
       }
       // 在串行边界内同步占用执行状态，持久化在退出该边界后完成。
       this.checkSubmission(generation);

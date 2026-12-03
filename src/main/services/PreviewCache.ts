@@ -36,5 +36,10 @@ export class PreviewCache {
   async publish(use: CacheUse, temporary: string) { await fs.promises.link(temporary, use.file); await this.maintenance.ready(use.file); }
   async fail(use: CacheUse) { if (use.fresh) await this.maintenance.abandon(use.file); use.release(); }
   async request() { await this.ready; return this.maintenance.create(this.directory, 'task', ''); }
-  async finish(directory: string) { try { await this.maintenance.abandon(directory); } catch (error) { console.warn('任务收尾登记失败：', error); } finally { this.maintenance.release(directory); await this.maintenance.sweep(); } }
+  async finish(directory: string) {
+    try { await this.maintenance.abandon(directory); }
+    catch (error) { console.warn('任务收尾登记失败：', error); }
+    await this.maintenance.release(directory).catch(() => { /* 释放错误已记录到缓存维护诊断。 */ });
+    await this.maintenance.sweep();
+  }
 }

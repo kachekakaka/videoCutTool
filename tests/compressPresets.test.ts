@@ -2,6 +2,21 @@ import { describe, it, expect } from 'vitest';
 import { buildCompressArgs, COMPRESS_PRESETS, formatCompressQuality, selectCompressPreset } from '../src/shared/compressPresets';
 
 describe('buildCompressArgs', () => {
+  it('整片压缩只对动态视频按输出序号保留帧时间', () => {
+    const streams = [
+      { index: 0, type: 'audio', codec: 'aac', attachedPicture: false, default: true },
+      { index: 1, type: 'video', codec: 'mjpeg', attachedPicture: true, default: false },
+      { index: 3, type: 'video', codec: 'h264', attachedPicture: false, default: true },
+      { index: 4, type: 'video', codec: 'h264', attachedPicture: false, default: false },
+    ];
+    const args = buildCompressArgs('in.avi', 'out.mp4', { enabled: true, preset: 'balanced' }, 'cpu',
+      { streams, stripCover: false, preserveFrameTimes: true });
+    expect(args.filter(arg => arg.startsWith('-fps_mode'))).toEqual(['-fps_mode:v:1', '-fps_mode:v:2']);
+    expect(args[args.indexOf('-fps_mode:v:1') + 1]).toBe('passthrough');
+    expect(args[args.indexOf('-c:v:0') + 1]).toBe('copy');
+    expect(args[args.indexOf('-c:a') + 1]).toBe('copy');
+  });
+
   it('应当为高画质预设生成 libx264 CRF18 与音频流复制参数', () => {
     const args = buildCompressArgs('input.mp4', 'output.mp4', {
       enabled: true,

@@ -8,6 +8,8 @@ import { MediaCuttingEngine } from '../src/main/services/MediaCuttingEngine';
 import { KeyframeProber } from '../src/main/services/KeyframeProber';
 import { MediaIndexStore } from '../src/main/services/MediaIndexStore';
 import { PlanRecordStore } from '../src/main/services/PlanRecordStore';
+import { ProcessingRuntime } from '../src/main/services/ProcessingRuntime';
+import { ConfigService } from '../src/main/services/ConfigService';
 import { CacheMaintenanceService } from '../src/main/services/CacheMaintenanceService';
 import { caseDirectory } from './caseDirectory';
 
@@ -27,6 +29,36 @@ async function setup() {
   return { directory, source, identity, indexes, engine, prober, manager, record };
 }
 describe('索引不可用时的方案保存和恢复', () => {
+  it.each(['plans', 'data'])('工作数据目录名为 %s 时，更新、入队和重启都读取其内部记录', async name => {
+    const parent = await caseDirectory(path.resolve('../videoCutTool_tmp/plan-storage-tests'), 'case-');
+    const data = path.join(parent, name);
+    const parentQueue = path.join(parent, 'queue_state.json'), parentRecovery = path.join(parent, 'plans_recovery', 'sample.json');
+    await fs.promises.mkdir(path.dirname(parentRecovery));
+    for (const file of [parentQueue, parentRecovery]) await fs.promises.writeFile(file, '父目录标记');
+    const source = path.join(parent, 'sample.mp4');
+    await fs.promises.writeFile(source, '只验证排队与恢复');
+    const open = () => new ProcessingRuntime({ config: new ConfigService(data, undefined, 'cli'), registryDirectory: path.join(parent, 'registry'), startupPolicy: 'restore' });
+    let runtime = open();
+    try {
+      await runtime.plans.ready;
+      await runtime.plans.pauseQueue();
+      const draft = new RetentionDraft(source, 4000);
+      const saved = await runtime.plans.savePlan({ ...draft.toRecord({ id: 'sample', title: '初稿', outputPath: source }), sourceIdentity: await fileIdentityAsync(source) });
+      await runtime.plans.savePlan({ ...saved, title: '已更新' });
+      expect((await runtime.plans.executePlan('sample')).success).toBe(true);
+      await runtime.close();
+      runtime = open();
+      await runtime.startRestoredQueue();
+      const read = async (relative: string) => JSON.parse(await fs.promises.readFile(path.join(data, relative), 'utf8'));
+      expect(await read('plans/sample.json')).toMatchObject({ title: '已更新', status: 'queued' });
+      expect((await read('plans_recovery/sample.json')).record).toMatchObject({ title: '已更新', status: 'ready' });
+      expect(await read('queue_state.json')).toMatchObject({ queuePaused: true, queuedIds: ['sample'] });
+      expect(runtime.engine.getState().queuedIds).toEqual(['sample']);
+      expect((await runtime.plans.listPlans()).map(plan => plan.id)).toEqual(['sample']);
+      expect((await runtime.plans.details()).issues).toEqual([]);
+      for (const file of [parentQueue, parentRecovery]) expect(await fs.promises.readFile(file, 'utf8')).toBe('父目录标记');
+    } finally { await runtime.close(); }
+  });
   it('中断写入后恢复旧修订和切点，不沿用新编辑内容', async () => {
     const x = await setup();
     const saved = await x.manager.savePlan(x.record);

@@ -93,6 +93,7 @@ export function buildCompressArgs(
     streams?: MediaStreamInfo[];
     targetVideoBitRate?: number;
     stripCover?: boolean;
+    preserveFrameTimes?: boolean;
     videoOnly?: boolean;
     startSeconds?: string;
     durationSeconds?: string;
@@ -170,6 +171,7 @@ export function buildCompressArgs(
   }
   selected?.filter(stream => stream.type === 'video').forEach((stream, index) => {
     if (stream.attachedPicture) args.push(`-c:v:${index}`, 'copy', `-disposition:v:${index}`, 'attached_pic');
+    else if (options.preserveFrameTimes) args.push(`-fps_mode:v:${index}`, 'passthrough');
   });
 
   // 4. 音频铁律：无损流复制

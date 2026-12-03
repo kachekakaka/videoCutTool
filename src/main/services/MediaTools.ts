@@ -21,6 +21,13 @@ export function consumeJob<T>(job: SharedJob<T>, signal?: AbortSignal): Promise<
 }
 export const abortError = () => Object.assign(new Error('操作已取消'), { name: 'AbortError' });
 
+export async function completeAudioLanguages(file: string, streams: MediaStreamInfo[], ffprobe: string, signal?: AbortSignal): Promise<MediaStreamInfo[]> {
+  const output = await runMediaTool(ffprobe, ['-v', 'error', '-probesize', '1048576', '-analyzeduration', '1000000', '-read_intervals', '%+#128', '-select_streams', 'a', '-show_entries', 'stream=index:stream_tags=language', '-of', 'json', file], { signal, timeoutMs: 30000 });
+  const probed: { streams?: { index: number; tags?: { language?: string } }[] } = JSON.parse(output);
+  const languages = new Map(probed.streams?.map(stream => [stream.index, stream.tags?.language]));
+  return streams.map(stream => stream.type === 'audio' && !stream.language ? { ...stream, language: languages.get(stream.index) } : stream);
+}
+
 /** 批量创建只读有限的格式／流摘要，绝不计算精确时长。 */
 export async function probeCompressionFile(file: string, ffprobe: string, signal?: AbortSignal): Promise<Pick<CompressionFile, 'width' | 'height' | 'check' | 'message'>> {
   try {

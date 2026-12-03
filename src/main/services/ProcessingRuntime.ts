@@ -1,4 +1,3 @@
-import path from 'path';
 import { ConfigService } from './ConfigService';
 import { CacheMaintenanceService } from './CacheMaintenanceService';
 import { MediaIndexService } from './MediaIndexService';
@@ -17,7 +16,7 @@ export class ProcessingRuntime {
   constructor(private options: { config: ConfigService; registryDirectory: string; startupPolicy: 'restore' | 'new-only' }) {
     this.config = options.config;
     this.maintenance = new CacheMaintenanceService(options.registryDirectory, { busy: () => Boolean(this.engine?.getActivePlanId()) || hasActiveMediaProcesses() });
-    this.maintenance.protect(this.config.getConfigPath(), path.join(this.config.getDataDirectory(), 'plans'));
+    this.maintenance.protect(this.config.getConfigPath(), this.config.getPlansDirectory());
     const settings = this.config.getConfig();
     this.indexes = new MediaIndexService(this.config.getDataDirectory(), this.maintenance, settings.ffprobePath);
     this.engine = new MediaCuttingEngine(settings.ffmpegPath, undefined, undefined, this.maintenance);

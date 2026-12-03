@@ -8,7 +8,7 @@ import { formatTaskTimestamp } from '../../shared/timeUtils';
 import { buildCompressArgs, buildScaleFilterArgs, compressVideoCodec } from '../../shared/compressPresets';
 import { addTime, subtractTime, ceilMicroseconds, formatMicroseconds, millisecondsTime } from '../../shared/mediaTime';
 import { KeyframeProber } from './KeyframeProber';
-import { abortError, fileIdentityAsync, needsTimestampRepair, presentationStart, presentationStartTime, probeFile, ProbedFile, resolveTool, runMediaTool, targetVideoBitRate } from './MediaTools';
+import { abortError, completeAudioLanguages, fileIdentityAsync, needsTimestampRepair, presentationStart, presentationStartTime, probeFile, ProbedFile, resolveTool, runMediaTool, targetVideoBitRate } from './MediaTools';
 import { resolveFormats, resolveNormalizationExtension, retainedStreams } from './MediaFormatResolver';
 import { resolveOutputBatch, resolveOutputDirectory } from './OutputPathResolver';
 import { buildSpatialFiltergraph, hasSpatialEffects, spatialOutputSize, validateSpatial, Dimension } from '../../shared/spatialFiltergraph';
@@ -18,7 +18,8 @@ import { createOutputWorkspace } from './OutputTaskWorkspace';
 import { publishOutput, removePublished } from './OutputPublisher';
 
 type Encoder = 'cpu' | 'nvenc' | 'qsv';
-type InputProvider = (file: string, signal?: AbortSignal) => Promise<{ url: string; close: () => Promise<void> }>;
+type CutPacket = { pts_time?: string; dts_time?: string; flags?: string; data_hash?: string };
+type InputProvider = KeyframeProber['input'];
 type PreparedSource = Readonly<{ identity: string; info: ProbedFile }>;
 type PlanExecutionData = Readonly<{
   plan: MediaRetentionPlan;
@@ -92,7 +93,7 @@ export class MediaCuttingEngine {
   private drainingBarrier: Promise<ExecutionCancelAllResult> | null = null;
   private queueEdits: Promise<unknown> = Promise.resolve();
   private pendingQueueState = false;
-  private pendingReadyCompensations = new Map<string, PlanRecord>();
+  private pendingQueueRollbacks = new Map<string, PlanRecord>();
   private pendingCancelReady: PlanRecord | null = null;
   private pendingCleanupFailed = new Map<string, PlanRecord>();
   private onQueueStateChange?: (state: { queuePaused: boolean; priorityPlanId: string | null; queuedIds: string[] }) => void;
@@ -118,7 +119,7 @@ export class MediaCuttingEngine {
   getQueueLength() { return this.queue.length; }
   isAccepted(id: string) {
     return this.getActivePlanId() === id || this.accepted.has(id) || this.submitting.has(id)
-      || this.pendingCancelReady?.id === id || this.pendingReadyCompensations.has(id) || this.pendingCleanupFailed.has(id);
+      || this.pendingCancelReady?.id === id || this.pendingQueueRollbacks.has(id) || this.pendingCleanupFailed.has(id);
   }
   getState(): EngineState {
     return {
@@ -324,7 +325,7 @@ export class MediaCuttingEngine {
           this.notify(rolledBack);
         } catch (compensateErr) {
           const diag = `任务提交快照持久化失败 (${queueErr instanceof Error ? queueErr.message : String(queueErr)})，且补偿回滚方案记录为 ready 失败 (${compensateErr instanceof Error ? compensateErr.message : String(compensateErr)})`;
-          this.pendingReadyCompensations.set(record.id, rolledBack);
+          this.pendingQueueRollbacks.set(record.id, rolledBack);
           this.blockStorage(new Error(diag));
           this.stateChanged();
           this.notifyQueueState();
@@ -350,7 +351,7 @@ export class MediaCuttingEngine {
     this.queue.push(job);
     this.notify(record);
   }
-  private deletingQueued = false;
+  private removingQueued = false;
   get storageIssue() { return this.storageError; }
 
   /** 队列编辑串行，记录落盘前保留恢复所需的顺序与优先项。 */
@@ -359,13 +360,13 @@ export class MediaCuttingEngine {
   }
   private async deleteQueuedRecord(id: string, removeRecord: () => Promise<boolean>) {
     if (this.drainingBarrier || this.getActivePlanId() === id || this.hasPendingFinal(id) || this.pendingCancelReady?.id === id
-      || this.pendingReadyCompensations.has(id) || this.pendingCleanupFailed.has(id) || this.submitting.has(id)) {
+      || this.pendingQueueRollbacks.has(id) || this.pendingCleanupFailed.has(id) || this.submitting.has(id)) {
       throw new PlanBusyError('方案正在处理或保存，完成后可删除');
     }
     const index = this.queue.findIndex(job => job.record.id === id);
     if (this.storageError) throw new Error(this.storageError);
     if (index < 0) return removeRecord();
-    this.deletingQueued = true;
+    this.removingQueued = true;
     const [job] = this.queue.splice(index, 1);
     const prevPriority = this.priorityPlanId;
     if (this.priorityPlanId === id) this.priorityPlanId = null;
@@ -390,12 +391,16 @@ export class MediaCuttingEngine {
       }
       throw err;
     } finally {
-      this.deletingQueued = false;
+      this.removingQueued = false;
       this.startDrain();
     }
   }
   async cancelQueuedPlan(id: string): Promise<ExecutionCancelResult> {
-    return this.editQueue(() => this.removeAndReset(id));
+    return this.editQueue(async () => {
+      this.removingQueued = true;
+      try { return await this.removeAndReset(id); }
+      finally { this.removingQueued = false; this.startDrain(); }
+    });
   }
   private async removeAndReset(id: string): Promise<ExecutionCancelResult> {
     if (this.drainingBarrier) return { success: false, outcome: 'skipped', message: '当前正在执行全部停止' };
@@ -403,7 +408,6 @@ export class MediaCuttingEngine {
     const index = this.queue.findIndex(job => job.record.id === id);
     if (index < 0) return { success: false, outcome: 'skipped', message: '方案未在排队列表中' };
     const [job] = this.queue.splice(index, 1);
-    this.accepted.delete(id);
     const prevPriority = this.priorityPlanId;
     if (this.priorityPlanId === id) this.priorityPlanId = null;
 
@@ -416,20 +420,17 @@ export class MediaCuttingEngine {
       planPersisted = true;
       await this.persistQueueState();
     } catch (err: any) {
-      // 事务回滚与补偿机制
+      this.queue.splice(index, 0, job);
+      this.priorityPlanId = prevPriority;
       if (planPersisted) {
-        // 补偿：若方案记录已持久化为 ready，但快照写入失败，必须将磁盘方案记录重新持久化为 queued
         try {
           await this.persist(originalRecord);
         } catch (compensateErr) {
-          console.error(`移出队列补偿失败：未能将方案记录恢复为 queued:`, compensateErr);
+          this.pendingQueueRollbacks.set(id, originalRecord);
+          this.pendingQueueState = true;
           this.blockStorage(compensateErr);
         }
       }
-      // 恢复原队列位置、accepted 和 priorityPlanId
-      this.queue.splice(index, 0, job);
-      this.accepted.set(id, job);
-      this.priorityPlanId = prevPriority;
       this.stateChanged();
       this.notifyQueueState();
       return {
@@ -437,6 +438,8 @@ export class MediaCuttingEngine {
         message: `移出队列失败，调度状态持久化未完成已恢复队列：${err instanceof Error ? err.message : String(err)}`,
       };
     }
+    this.pendingQueueRollbacks.delete(id);
+    this.accepted.delete(id);
     this.notify(readyRecord, true);
     this.stateChanged();
     this.notifyQueueState();
@@ -586,6 +589,7 @@ cancelActivePlan(id: string): Promise<ExecutionCancelResult> {
       const readyRecord: PlanRecord = { ...job.record, status: 'ready', error: undefined };
       try {
         await this.persist(readyRecord);
+        this.pendingQueueRollbacks.delete(job.record.id);
         this.accepted.delete(job.record.id);
         this.notify(readyRecord, true);
         dequeuedCount++;
@@ -639,7 +643,7 @@ queueStateWriteFailed(error: unknown) {
   }
 
   private nextDispatchIndex() {
-    if (this.deletingQueued) return -1;
+    if (this.removingQueued) return -1;
     if (this.queuePaused && this.restoredPriorityHeld) return -1;
     const index = this.queuePaused ? this.queue.findIndex(job => job.record.id === this.priorityPlanId) : 0;
     const job = this.queue[index];
@@ -766,12 +770,9 @@ queueStateWriteFailed(error: unknown) {
   retryPendingWrites(): Promise<void> {
     if (this.drainingBarrier) return this.drainingBarrier.then(() => this.retryPendingWrites());
     if (this.retryTask) return this.retryTask;
-    const pending = this.pendingFinal;
-    const pendingCancel = this.pendingCancelReady;
-    const pendingCompensations = [...this.pendingReadyCompensations.values()];
-    const pendingFailed = [...this.pendingCleanupFailed.values()];
-
-    this.retryTask = (async () => {
+    this.retryTask = this.editQueue(async () => {
+      const pending = this.pendingFinal;
+      const pendingCancel = this.pendingCancelReady;
       if (pending) {
         await this.persist(pending);
         if (this.pendingFinal === pending) {
@@ -788,12 +789,12 @@ queueStateWriteFailed(error: unknown) {
           this.pendingCancelReady = null;
         }
       }
-      for (const rec of pendingCompensations) {
+      for (const rec of this.pendingQueueRollbacks.values()) {
         await this.persist(rec);
-        this.pendingReadyCompensations.delete(rec.id);
+        this.pendingQueueRollbacks.delete(rec.id);
         this.notify(rec);
       }
-      for (const rec of pendingFailed) {
+      for (const rec of this.pendingCleanupFailed.values()) {
         await this.persist(rec);
         this.pendingCleanupFailed.delete(rec.id);
         this.notify(rec);
@@ -805,7 +806,7 @@ queueStateWriteFailed(error: unknown) {
       this.storageError = null;
       this.stateChanged();
       this.startDrain();
-    })().finally(() => { this.retryTask = null; });
+    }).finally(() => { this.retryTask = null; });
     return this.retryTask;
   }
   async shutdown() {
@@ -860,7 +861,7 @@ queueStateWriteFailed(error: unknown) {
   }
   executeRawPlan(data: PlanExecutionData, signal?: AbortSignal): Promise<CutResult> { return this.executionSnapshot().executeSnapshot(data, signal); }
   async compressFile(input: string, output: string, config: CompressConfig, encoder: Encoder = 'cpu', signal?: AbortSignal, spatialFilterArgs?: string[], progressKey?: string, cpuRetry = false, stripCover = false, prepared?: ProbedFile): Promise<void> {
-    return this.executionSnapshot().compressFile(input, output, config, encoder, signal, spatialFilterArgs, progressKey, cpuRetry, stripCover, prepared);
+    return this.executionSnapshot().compressFile(input, output, config, encoder, signal, { spatialFilterArgs, progressKey, cpuRetry, stripCover, prepared });
   }
   resolveSafeSingleOutputPath(candidate: string, source: string, title?: string) { return resolveOutputBatch({ directory: path.dirname(candidate), source, extension: path.extname(candidate) || path.extname(source), title })[0]; }
   resolveSafeSegmentPaths(directory: string, _base: string, extension: string, count: number, source: string, title?: string) { return resolveOutputBatch({ directory, source, extension, count, title, segmented: true }); }
@@ -885,11 +886,18 @@ class PlanExecution {
     await runMediaTool(this.ffmpegPath, ['-progress', 'pipe:1', '-nostats', ...args], { signal, captureOutput: false, onOutput });
     this.tracker.complete(key);
   }
-  async compressFile(input: string, output: string, config: CompressConfig, encoder: Encoder = 'cpu', signal?: AbortSignal, spatialFilterArgs?: string[], progressKey?: string, cpuRetry = false, stripCover = false, prepared?: ProbedFile): Promise<void> {
+  async compressFile(input: string, output: string, config: CompressConfig, encoder: Encoder, signal: AbortSignal | undefined, options: {
+    spatialFilterArgs?: string[]; progressKey?: string; cpuRetry?: boolean; stripCover?: boolean; prepared?: ProbedFile; preserveFrameTimes?: boolean;
+  }): Promise<void> {
+    const { spatialFilterArgs, progressKey, cpuRetry, stripCover = false, prepared, preserveFrameTimes } = options;
     const info = prepared || await probeFile(input, this.ffprobePath, signal);
     const targetRate = config.targetSizePercent === undefined ? undefined
       : this.targetRate ?? await targetVideoBitRate(input, info, config.targetSizePercent, this.ffprobePath, signal);
-    await this.runStep(progressKey, buildCompressArgs(input, output, config, encoder, { streams: retainedStreams(info.streams, stripCover), stripCover: false, spatialFilterArgs, targetVideoBitRate: targetRate }), info.durationMs, signal, cpuRetry);
+    await this.runStep(progressKey, buildCompressArgs(input, output, config, encoder, { streams: retainedStreams(info.streams, stripCover), stripCover: false, spatialFilterArgs, targetVideoBitRate: targetRate, preserveFrameTimes }), info.durationMs, signal, cpuRetry);
+  }
+  private async cutPackets(file: string, stream: string, interval: string, signal?: AbortSignal): Promise<CutPacket[]> {
+    const json = await runMediaTool(this.ffprobePath, ['-v', 'error', '-select_streams', stream, '-read_intervals', interval, '-show_packets', '-show_data_hash', 'crc32', '-show_entries', 'packet=pts_time,dts_time,flags,data_hash', '-of', 'json', file], { signal, timeoutMs: 30000 });
+    return JSON.parse(json).packets || [];
   }
   private async cut(source: string, segment: PlanSegment, output: string, streams: MediaStreamInfo[], signal?: AbortSignal, offset = millisecondsTime(0), progressKey?: string, prepared?: ProbedFile) {
     let startUs = ceilMicroseconds(addTime(segment.seekTime || millisecondsTime(segment.safeRange.startMs), offset));
@@ -901,17 +909,27 @@ class PlanExecution {
     // 音频可能比首幅视频更早；保留片头时以首幅视频核验关键帧，不能把公共零点当作视频包。
     const targetUs = originUs + (startUs === 0n && !segment.seekTime ? ceilMicroseconds(millisecondsTime(info.videoStartMs)) : startUs);
     // 只在执行裁剪时读取切点附近的包；用关键帧 DTS 定位，避免 B 帧导致退到前一个 GOP。
-    const packets = JSON.parse(await runMediaTool(this.ffprobePath, ['-v', 'error', '-select_streams', String(info.videoIndex), '-read_intervals', `${formatMicroseconds(targetUs > 1000000n ? targetUs - 1000000n : 0n)}%${formatMicroseconds(targetUs + 1000000n)}`, '-show_packets', '-show_data_hash', 'crc32', '-show_entries', 'packet=pts_time,dts_time,flags,data_hash', '-of', 'json', source], { signal, timeoutMs: 30000 })).packets || [];
-    const key = packets.find((p: any) => p.flags?.includes('K') && Number.isFinite(Number(p.dts_time)) && Math.abs(Number(p.pts_time) * 1e6 - Number(targetUs)) <= 2);
-    if (!key) throw new Error('未找到方案指定的关键帧，已停止导出，请重新分析素材');
-    const decodeUs = BigInt(Math.round(Number(key.dts_time) * 1e6));
-    const durationUs = endUs + originUs - decodeUs;
+    const interval = `${formatMicroseconds(targetUs > 1000000n ? targetUs - 1000000n : 0n)}%${formatMicroseconds(targetUs + 1000000n)}`;
+    const packets = await this.cutPackets(source, String(info.videoIndex), interval, signal);
+    const key = packets.find(p => p.flags?.includes('K') && Math.abs(Number(p.pts_time) * 1e6 - Number(targetUs)) <= 2);
+    if (!key?.data_hash) throw new Error('未找到方案指定的关键帧，已停止导出，请重新分析素材');
+    let inputSeek: string[] = [], outputSeek: string[] = [], durationUs = endUs;
+    if (Number.isFinite(Number(key.dts_time))) {
+      const decodeUs = BigInt(Math.round(Number(key.dts_time) * 1e6));
+      if (decodeUs > originUs) inputSeek = ['-seek2any', '1', '-seek_timestamp', '1', '-ss', formatMicroseconds(decodeUs)];
+      outputSeek = ['-ss', formatMicroseconds(decodeUs)];
+      durationUs = endUs + originUs - decodeUs;
+    } else {
+      // 有 B 帧的 MKV 可能省略首包 DTS。只有实际文件首包就是目标时才能顺序复制。
+      const [head] = await this.cutPackets(source, String(info.videoIndex), '%+#1', signal);
+      if (!head?.flags?.includes('K') || head.pts_time !== key.pts_time || head.data_hash !== key.data_hash) {
+        throw new Error('目标关键帧缺少解码时间，无法可靠定位，已停止导出');
+      }
+      inputSeek = ['-start_at_zero'];
+    }
     const mp4 = ['.mp4', '.mov', '.m4v'].includes(path.extname(output).toLowerCase());
-    // FLV 片头不作输入寻址；其他位置可能退回较早的 GOP，保留源时间戳后
-    // 再按目标 DTS 丢弃前置包，避免错误起帧。仍逐段流复制，不生成整片副本。
-    const inputSeek = decodeUs > originUs ? ['-seek2any', '1', '-seek_timestamp', '1', '-ss', formatMicroseconds(decodeUs)] : [];
-    await this.runStep(progressKey, ['-n', '-copyts', ...inputSeek, '-i', source, '-ss', formatMicroseconds(decodeUs), '-t', formatMicroseconds(durationUs), '-c', 'copy', '-avoid_negative_ts', 'make_zero', ...(mp4 ? ['-movie_timescale', '720000'] : []), ...streams.flatMap(stream => ['-map', `0:${stream.index}`]), ...this.audioDispositions(streams), output], Number(durationUs) / 1000, signal);
-    const first = JSON.parse(await runMediaTool(this.ffprobePath, ['-v', 'error', '-select_streams', 'V:0', '-read_intervals', '%+#1', '-show_packets', '-show_data_hash', 'crc32', '-show_entries', 'packet=pts_time,flags,data_hash', '-of', 'json', output], { signal, timeoutMs: 30000 })).packets?.[0];
+    await this.runStep(progressKey, ['-n', '-copyts', ...inputSeek, '-i', source, ...outputSeek, '-t', formatMicroseconds(durationUs), '-c', 'copy', '-avoid_negative_ts', 'make_zero', ...(mp4 ? ['-movie_timescale', '720000'] : []), ...streams.flatMap(stream => ['-map', `0:${stream.index}`]), ...this.audioDispositions(streams), output], Number(durationUs) / 1000, signal);
+    const [first] = await this.cutPackets(output, 'V:0', '%+#1', signal);
     if (!first?.flags?.includes('K') || first.data_hash !== key.data_hash) throw new Error('导出首帧与方案关键帧不符，已停止发布输出');
   }
   private async concat(files: string[], output: string, directory: string, signal?: AbortSignal, progressKey?: string) {
@@ -984,7 +1002,7 @@ class PlanExecution {
     const { directory } = workspace;
     this.onTaskDir?.(directory);
     return this.maintenance.task(directory, async () => {
-    let indexedInput: { url: string; close: () => Promise<void> } | undefined;
+    let indexedInput: Awaited<ReturnType<InputProvider>> | undefined;
     const publishedPaths: string[] = [];
     try {
       if (!plan.outputs.length || (!compressionOnly && plan.outputs.some(output => !output.planSegments.length))) throw new Error('未选择任何保留片段');
@@ -992,8 +1010,11 @@ class PlanExecution {
       if (await fileIdentityAsync(plan.sourcePath) !== boundSource.identity) throw new Error('导出开始前原片发生变化，未发布结果');
       const info = boundSource.info || await probeFile(plan.sourcePath, this.ffprobePath, signal);
       if (!compressionOnly) indexedInput = await this.inputProvider?.(plan.sourcePath, signal);
-      const streams = retainedStreams(info.streams, plan.stripOriginalCover !== false);
       const precise = plan.exportPrecision === 'frame';
+      let streams = retainedStreams(info.streams, plan.stripOriginalCover !== false);
+      if (precise && indexedInput?.streamContainer && streams.some(stream => stream.type === 'audio' && !stream.language)) {
+        streams = await completeAudioLanguages(plan.sourcePath, streams, this.ffprobePath, signal);
+      }
       if (precise && (compressionOnly || plan.compress?.enabled)) throw new Error('精确导出不能同时使用智能降码或整片压缩');
       const sourceDim = { width: info.width, height: info.height };
       const configs = plan.outputs.flatMap(output => output.spatialSegments.map(segment => segment.spatialConfig));
@@ -1022,7 +1043,7 @@ class PlanExecution {
         }
       };
       let source = indexedInput?.url || plan.sourcePath, sourceStreams = streams, seekOffset: MediaTime = millisecondsTime(0), sourceInfo = info;
-      const repairTimestamps = !precise && await needsTimestampRepair(source, info, this.ffprobePath, signal);
+      const repairTimestamps = !compressionOnly && !precise && await needsTimestampRepair(source, info, this.ffprobePath, signal);
       const durations = plan.outputs.map(output => compressionOnly ? [info.durationMs] : output.planSegments.map(segment => segment.safeRange.endMs - Number(ceilMicroseconds(segment.seekTime || millisecondsTime(segment.safeRange.startMs))) / 1000));
       const outputCount = plan.outputs.length;
       const steps: ExecutionStep[] = [];
@@ -1044,7 +1065,7 @@ class PlanExecution {
         const normalized = path.join(directory, `normalized${resolveNormalizationExtension(streams)}`);
         await this.runStep('normalize', ['-n', '-fflags', '+genpts', '-copyts', '-start_at_zero', '-i', source, ...streams.flatMap(stream => ['-map', `0:${stream.index}`]), '-c', 'copy', ...this.audioDispositions(streams), normalized], info.durationMs, signal);
         const normalizedInfo = await probeFile(normalized, this.ffprobePath, signal);
-        if (!compressionOnly) seekOffset = subtractTime(await presentationStartTime(normalized, normalizedInfo, this.ffprobePath, signal), await presentationStartTime(source, info, this.ffprobePath, signal));
+        seekOffset = subtractTime(await presentationStartTime(normalized, normalizedInfo, this.ffprobePath, signal), await presentationStartTime(source, info, this.ffprobePath, signal));
         source = normalized; sourceStreams = normalizedInfo.streams; sourceInfo = normalizedInfo;
       }
 
@@ -1078,7 +1099,10 @@ class PlanExecution {
           await encode(output, (selected, retry) => this.spatialPiece(input, output, pieces, filePlan.planSegments, filePlan, sourceDim, target, effectiveCompressConfig, selected, signal, `encode:${i}`, retry));
         } else if (needCompress) {
           output = path.join(directory, `encoded_${i}${formats.outputExtension}`);
-          await encode(output, (selected, retry) => this.compressFile(input, output, effectiveCompressConfig, selected, signal, undefined, `encode:${i}`, retry, compressionOnly && plan.stripOriginalCover, compressionOnly ? sourceInfo : undefined));
+          await encode(output, (selected, retry) => this.compressFile(input, output, effectiveCompressConfig, selected, signal, {
+            progressKey: `encode:${i}`, cpuRetry: retry, stripCover: compressionOnly && plan.stripOriginalCover,
+            prepared: compressionOnly ? sourceInfo : undefined, preserveFrameTimes: compressionOnly,
+          }));
         }
         // 完成拼接后才统一移动展示起点；修改中间片会使跨段解码时间重叠。
         if (!needCompress && ['.mp4', '.mov', '.m4v'].includes(path.extname(output).toLowerCase())) {

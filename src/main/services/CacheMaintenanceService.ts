@@ -232,18 +232,20 @@ export class CacheMaintenanceService {
     if (this.closed) { const count = this.references.get(key(file)) ?? 0; if (count > 1) this.references.set(key(file), count - 1); else this.references.delete(key(file)); return Promise.resolve(); }
     const task = this.serial(async () => {
       const count = this.references.get(key(file)) ?? 0;
+      if (!count) return;
       if (count > 1) this.references.set(key(file), count - 1); else this.references.delete(key(file));
       const root = this.roots.get(key(path.dirname(file))), entry = root?.entries.get(path.basename(file));
       if (root && entry) {
         entry.used = this.now();
-        if (count <= 1) { entry.released = this.now(); await this.save(root, entry); }
+        if (count === 1) {
+          entry.released = entry.used;
+          this.schedule();
+          await this.save(root, entry);
+        }
         else if (this.now() - (this.persisted.get(key(this.recordPath(root, entry)))?.time ?? 0) >= 30000) await this.save(root, entry);
       }
-    }).catch(e => {
-      this.report(file, e);
-      throw e;
     });
-    this.schedule();
+    void task.catch(error => this.report(file, error));
     return task;
   }
   async releaseAsync(file: string): Promise<void> { await this.release(file); }

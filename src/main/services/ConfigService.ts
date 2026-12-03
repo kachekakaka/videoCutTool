@@ -6,6 +6,10 @@ import { resolveOutputBatch, resolveOutputDirectory } from './OutputPathResolver
 import { resolveFormats } from './MediaFormatResolver';
 import { acquireDataDirectory } from './DataDirectoryLock';
 
+export function plansDirectoryFor(dataDirectory: string): string {
+  return path.join(dataDirectory, 'plans');
+}
+
 export class ConfigService {
   private configPath: string;
   private currentConfig: AppConfig;
@@ -83,7 +87,7 @@ export class ConfigService {
       fs.mkdirSync(resolvedDataDir, { recursive: true });
     }
 
-    const plansDir = path.join(resolvedDataDir, 'plans');
+    const plansDir = plansDirectoryFor(resolvedDataDir);
     if (!fs.existsSync(plansDir)) {
       fs.mkdirSync(plansDir, { recursive: true });
     }
@@ -122,7 +126,7 @@ export class ConfigService {
   }
 
   public getPlansDirectory(): string {
-    return path.join(this.dataDir, 'plans');
+    return plansDirectoryFor(this.dataDir);
   }
 
   /**

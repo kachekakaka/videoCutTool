@@ -1,6 +1,7 @@
 import path from 'path';
 import { CacheMaintenanceService } from './CacheMaintenanceService';
 import { KeyframePoint, MediaMetadata, MediaTime } from '../../shared/types';
+import type { StreamContainer } from '../../shared/streamPlayback';
 import { ceilMicroseconds, compareTime, formatMicroseconds, frameTime, millisecondsTime, rational, timeMs } from '../../shared/mediaTime';
 import { abortError, consumeJob, fileIdentity, fileIdentityAsync, MediaLimiter, probeFile, ProbedFile, resolveTool, runMediaTool, SharedJob } from './MediaTools';
 import { MediaIndexStore } from './MediaIndexStore';
@@ -111,11 +112,13 @@ export class KeyframeProber {
     if (await fileIdentityAsync(file) !== identity) throw new Error('读取期间素材已变化，请重新打开');
     return this.toMetadata(file, info, index.points);
   }
-  async input(file: string, signal?: AbortSignal): Promise<{ url: string; close: () => Promise<void> }> {
-    if (await this.streamIndexes?.identify(file) !== 'flv') return { url: file, close: async () => {} };
+  async input(file: string, signal?: AbortSignal): Promise<{ url: string; close: () => Promise<void>; streamContainer?: StreamContainer }> {
+    const container = await this.streamIndexes?.identify(file);
+    if (container !== 'flv') return { url: file, close: async () => {}, streamContainer: container ?? undefined };
     const data = await this.streamIndexes!.complete(file, signal);
     if (!data || data.discontinuity || data.keys.some(k => k.dtsMs === undefined)) throw new Error('素材没有可用的 FLV 导出索引');
-    return openIndexedFlv(file, data.keys.map(k => ({ position: k.position, dtsMs: k.dtsMs! })), data.durationMs + data.originUs / 1000, signal);
+    const input = await openIndexedFlv(file, data.keys.map(k => ({ position: k.position, dtsMs: k.dtsMs! })), data.durationMs + data.originUs / 1000, signal);
+    return { ...input, streamContainer: container };
   }
   private toMetadata(file: string, info: ProbedFile, points?: KeyframePoint[]): MediaMetadata {
     return { sourceIdentity: fileIdentity(file), filePath: file, fileName: path.basename(file), durationMs: info.durationMs, width: info.width, height: info.height, displayAspectRatio: info.displayAspectRatio, fps: info.fps, keyframes: points?.map(point => Math.max(0, point.timeMs)) || [0], keyframePoints: points, timeOrigin: info.origin, streams: info.streams };
