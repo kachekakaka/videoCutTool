@@ -13,7 +13,8 @@ import { CompressionPreviewService } from '../src/main/services/CompressionPrevi
 import { PlaybackPreviewService } from '../src/main/services/PlaybackPreviewService';
 import { StreamPlaybackSessionService } from '../src/main/services/StreamPlaybackSessionService';
 import { CacheMaintenanceService, externalTemporaryDirectory as getExternalTmpDir } from '../src/main/services/CacheMaintenanceService';
-import { MediaLimiter, stopMediaProcesses, clearProbeCache, resolveTool, abortError } from '../src/main/services/MediaTools';
+import { MediaLimiter, stopMediaProcesses, clearProbeCache, resolveTool, abortError, fileIdentityAsync, probeFile } from '../src/main/services/MediaTools';
+import { readMp4SeekOverlay, readMp4SeekRange, type Mp4SeekOverlay } from '../src/main/services/Mp4Index';
 import { inspectRepairSource, repairToMp4 } from '../src/main/services/TimelineRepairService';
 import { ProcessingRuntime } from '../src/main/services/ProcessingRuntime';
 import { TimelineRepairProgress, TimelineRepairResult } from '../src/shared/timelineRepair';
@@ -327,6 +328,28 @@ handle('media:probeKeyframes', async (event, filePath: string, id: string) => {
 });
 handle('media:cancelKeyframes', async (event, id: string) => { requestId(id); const key = `${event.sender.id}:${id}`; markCanceled(`scan:${key}`); scanRequests.get(key)?.controller.abort(); });
 handle('media:adjacentFrame', async (_event, file: string, time: number, direction: -1 | 1) => { await files.check(file); return prober.adjacentFrame(file, time, direction); });
+const previewIndexes = new Map<string, Promise<Mp4SeekOverlay | undefined>>();
+async function previewIndex(file: string, identity: string) {
+  let job = previewIndexes.get(identity);
+  if (!job) {
+    job = (async () => {
+      const info = await probeFile(file, resolveTool('ffprobe', configService.getConfig().ffprobePath));
+      const index = await readMp4SeekOverlay(file, info);
+      if (await fileIdentityAsync(file) !== identity) throw new Error('素材已变化，请重新打开');
+      return index;
+    })();
+    if (previewIndexes.size >= 4) previewIndexes.delete(previewIndexes.keys().next().value!);
+    previewIndexes.set(identity, job);
+    job.catch(() => { if (previewIndexes.get(identity) === job) previewIndexes.delete(identity); });
+  }
+  return job;
+}
+handle('media:prepareSeekIndex', async (_event, input: string) => {
+  const file = await files.check(input);
+  const identity = await fileIdentityAsync(file);
+  const index = await previewIndex(file, identity);
+  return index ? { identity, anchors: index.anchors } : null;
+});
 handlePreview('media:preparePlayback', async (event, page, file: string, convert: boolean, id: string) => {
   requestId(id); if (typeof convert !== 'boolean') throw new Error('播放选项无效'); await files.check(file);
   page.check();
@@ -629,7 +652,20 @@ const startup = app.whenReady().then(async () => {
 
       filePath = await files.check(filePath);
       const stat = await fs.promises.stat(filePath);
-      const totalSize = stat.size;
+      const identity = parsed.searchParams.get('seekIndex');
+      if (identity && identity !== await fileIdentityAsync(filePath)) return new Response('素材已变化', { status: 409 });
+      const overlay = identity ? await previewIndex(filePath, identity) : undefined;
+      if (identity && !overlay) return new Response('预览索引不可用', { status: 409 });
+      const leading = overlay?.leading;
+      const totalSize = stat.size + (leading ? leading.header.length + leading.sourceLength : 0);
+      const readRange = async (start: number, end: number) => {
+        const release = await maintenance.pin(filePath);
+        const stream = overlay
+          ? Readable.from(readMp4SeekRange(filePath, overlay, stat.size, start, end), { objectMode: false })
+          : fs.createReadStream(filePath, { start, end });
+        stream.once('close', release); stream.once('error', release);
+        return Readable.toWeb(stream) as ReadableStream<Uint8Array>;
+      };
       const mimeType = getMimeType(filePath);
       const rangeHeader = request.headers.get('range');
 
@@ -650,10 +686,7 @@ const startup = app.whenReady().then(async () => {
 
           const validEnd = Math.min(end, totalSize - 1);
           const chunkSize = validEnd - start + 1;
-          const release = await maintenance.pin(filePath);
-          const nodeStream = fs.createReadStream(filePath, { start, end: validEnd });
-          nodeStream.once('close', release); nodeStream.once('error', release);
-          const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+          const webStream = await readRange(start, validEnd);
 
           return new Response(webStream, {
             status: 206,
@@ -668,10 +701,7 @@ const startup = app.whenReady().then(async () => {
         }
       }
 
-      const release = await maintenance.pin(filePath);
-      const nodeStream = fs.createReadStream(filePath);
-      nodeStream.once('close', release); nodeStream.once('error', release);
-      const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+      const webStream = totalSize ? await readRange(0, totalSize - 1) : null;
 
       return new Response(webStream, {
         status: 200,

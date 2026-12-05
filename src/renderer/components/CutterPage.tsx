@@ -736,7 +736,11 @@ export const CutterPage: React.FC<CutterPageProps> = ({
 
   // 插入切点
   const handleInsertCut = () => {
-    if (!draft || !metadata || playerRef.current?.isNavigating()) return;
+    if (!draft || !metadata) return;
+    if (playerRef.current?.isNavigating()) {
+      setNotice({ type: 'warning', message: '这次未插入切点。请等定位完成、画面就绪后再按 C。' });
+      return;
+    }
     const timeMs = playerRef.current ? playerRef.current.getCurrentTimeMs() : currentTimeMs;
     let success = false;
     commitDraftChange((d) => {
@@ -1466,6 +1470,10 @@ export const CutterPage: React.FC<CutterPageProps> = ({
             onSeek={(ms) => {
               setAuditionRange(null);
               playerRef.current?.seekTo(ms);
+            }}
+            onScrub={(ms) => {
+              setAuditionRange(null);
+              playerRef.current?.scrubTo(ms);
             }}
             shortcutsEnabled={shortcutsEnabled}
             onDeleteCut={handleDeleteCut}

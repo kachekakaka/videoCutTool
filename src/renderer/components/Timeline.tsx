@@ -51,6 +51,7 @@ interface TimelineProps {
   isPlaying?: boolean;
   aspectRatioMode?: 'auto' | '16:9' | '1:1';
   onSeek: (timeMs: number) => void;
+  onScrub: (timeMs: number) => void;
   onDeleteCut?: (cutMs: number) => void;
   onMoveCut?: (cutIndex: number, newTimeMs: number) => boolean;
   onTogglePlay?: () => void;
@@ -82,6 +83,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   isPlaying = false,
   aspectRatioMode = 'auto',
   onSeek,
+  onScrub,
   onDeleteCut,
   onMoveCut,
   onTogglePlay,
@@ -109,6 +111,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   const popoverInputRef = useRef<HTMLInputElement | null>(null);
 
   const isDraggingRef = useRef(false);
+  const scrubTarget = useRef(0);
   const isPanningRef = useRef(false);
   const panStartXRef = useRef(0);
   const panStartViewMsRef = useRef(0);
@@ -520,7 +523,7 @@ export const Timeline: React.FC<TimelineProps> = ({
     const targetMs = getTimeFromMouseEvent(e);
     isDraggingRef.current = true;
     blankDownRef.current = { x: e.clientX, y: e.clientY, timeMs: targetMs };
-    onSeek(targetMs);
+    scrubTarget.current = targetMs;
   };
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -544,7 +547,8 @@ export const Timeline: React.FC<TimelineProps> = ({
         // 转为常规时间轴游标 Seek
         isDraggingRef.current = true;
         const targetMs = getTimeFromMouseEvent(e);
-        onSeek(targetMs);
+        scrubTarget.current = targetMs;
+        onScrub(targetMs);
         return;
       }
     }
@@ -608,11 +612,13 @@ export const Timeline: React.FC<TimelineProps> = ({
         }
       }
       const targetMs = getTimeFromMouseEvent(e);
-      onSeek(targetMs);
+      scrubTarget.current = targetMs;
+      onScrub(targetMs);
     }
   };
 
-  const handleMouseUp = () => {
+  const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (isDraggingRef.current) onSeek(e.type === 'mouseup' ? getTimeFromMouseEvent(e) : scrubTarget.current);
     // 1. 清除长按计时器
     if (longPressTimerRef.current) {
       clearTimeout(longPressTimerRef.current);

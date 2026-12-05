@@ -23,6 +23,7 @@ export interface ElectronAPI {
   probeKeyframes: (filePath: string, id: string) => Promise<number[]>;
   cancelKeyframes: (id: string) => Promise<void>;
   adjacentFrame: (file: string, time: number, direction: -1 | 1) => Promise<number>;
+  prepareSeekIndex: (file: string) => Promise<{ identity: string; anchors: number[] } | null>;
   preparePlayback: (file: string, convert: boolean, id: string) => Promise<{ path?: string; needsConversion?: boolean; timeOffsetMs?: number }>;
   cancelPlayback: (id: string) => Promise<void>;
   releasePlayback: (id: string) => Promise<void>;

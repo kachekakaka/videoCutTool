@@ -32,6 +32,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   probeKeyframes: (filePath: string, id: string): Promise<number[]> => ipcRenderer.invoke('media:probeKeyframes', filePath, id),
   cancelKeyframes: id => ipcRenderer.invoke('media:cancelKeyframes', id),
   adjacentFrame: (file, time, direction) => ipcRenderer.invoke('media:adjacentFrame', file, time, direction),
+  prepareSeekIndex: (file) => ipcRenderer.invoke('media:prepareSeekIndex', file),
   preparePlayback: (file, convert, id) => ipcRenderer.invoke('media:preparePlayback', file, convert, id),
   cancelPlayback: id => ipcRenderer.invoke('media:cancelPlayback', id),
   releasePlayback: id => ipcRenderer.invoke('media:releasePlayback', id),
