@@ -1,6 +1,6 @@
 import { useRef, useEffect, useLayoutEffect, useState, forwardRef, useImperativeHandle } from 'react';
 import { useStreamPlayback } from '../media/useStreamPlayback';
-import { DEFAULT_APP_CONFIG } from '../../shared/types';
+import { DEFAULT_APP_CONFIG, type MediaMetadata } from '../../shared/types';
 
 export interface VideoPlayerRef {
   scrubTo: (timeMs: number) => void;
@@ -9,6 +9,7 @@ export interface VideoPlayerRef {
   getCurrentTimeMs: () => number; getIsPlaying: () => boolean; isNavigating: () => boolean;
 }
 interface VideoPlayerProps {
+  savedSeekIndex?: MediaMetadata['previewSeekIndex'];
   onStreamOpenSettled?: () => void;
   playbackRate?: number;
   volume?: number;
@@ -22,7 +23,7 @@ interface VideoPlayerProps {
 export { formatTimecode, parseTimecodeToMs } from '../../shared/timeUtils';
 
 export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
-  videoPath, durationMs, fps = 30, timeOriginMs = 0, playbackRate = 1, volume = DEFAULT_APP_CONFIG.playbackVolume, muted = true, isActive = true, shortcutsEnabled = true, videoWidth, videoHeight, displayAspectRatio, children, onTimeUpdate, onPlayStateChange, onInsertCut, aspectRatioMode = 'auto', auditionRange, onAuditionEnd, onStreamOpenSettled,
+  videoPath, savedSeekIndex, durationMs, fps = 30, timeOriginMs = 0, playbackRate = 1, volume = DEFAULT_APP_CONFIG.playbackVolume, muted = true, isActive = true, shortcutsEnabled = true, videoWidth, videoHeight, displayAspectRatio, children, onTimeUpdate, onPlayStateChange, onInsertCut, aspectRatioMode = 'auto', auditionRange, onAuditionEnd, onStreamOpenSettled,
 }, ref) => {
   const videoRef = useRef<HTMLVideoElement | null>(null), position = useRef(0), navigationEpoch = useRef(0), navigation = useRef(Promise.resolve());
   const presented = useRef<{ ms: number; at: number } | null>(null), navigating = useRef(false), wantsPlayback = useRef(false), callbacks = useRef({ onTimeUpdate, auditionRange, onAuditionEnd });
@@ -61,11 +62,12 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
   const streamAnnouncedAt = useRef(0);
   const finishedAudition = useRef<typeof auditionRange>(null);
   const playbackPath = currentPreview?.path || videoPath, offset = currentPreview?.offset ?? timeOriginMs;
+  const initialIndex = currentPreview ? undefined : savedSeekIndex;
   useLayoutEffect(() => {
     discardClicks();
-    indexJob.current = null; activeIndex.current = null;
+    indexJob.current = null; activeIndex.current = initialIndex ?? null;
     scrub.current = null; presented.current = null; unconfirmed.current = false;
-  }, [playbackPath]);
+  }, [playbackPath, initialIndex]);
   const stream = useStreamPlayback(videoRef, videoPath, isActive, {
     openSettled: onStreamOpenSettled,
     current: () => position.current,
@@ -308,14 +310,14 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
     };
     window.addEventListener('keydown', handle); return () => window.removeEventListener('keydown', handle);
   });
-  const source = stream.route === 'native' ? (/^(https?:|media:)/.test(playbackPath) ? playbackPath : `media://video?path=${encodeURIComponent(playbackPath)}`) : undefined;
+  const source = stream.route === 'native' ? (/^(https?:|media:)/.test(playbackPath) ? playbackPath : `media://video?path=${encodeURIComponent(playbackPath)}` + (initialIndex ? '&seekIndex=' + encodeURIComponent(initialIndex.identity) : '')) : undefined;
   return <div className="w-full flex-1 min-h-0 flex flex-col rounded-2xl overflow-hidden bg-[#161b22]/90 border border-white/10 shadow-2xl">
     <div ref={viewport} className="relative flex-1 min-h-0 w-full bg-black/95 flex items-center justify-center overflow-hidden select-none">
       <div
         style={{ width: contentWidth, height: contentWidth / ratio }}
         className="relative flex-none flex items-center justify-center max-h-full max-w-full"
       >
-        <video ref={videoRef} src={source} muted={muted} onLoadedMetadata={() => { applyPlaybackRate(); applyAudio(); if (stream.route === 'native' && !activeIndex.current && !clickQueue.current) void seek(position.current); }} onPlay={() => onPlayStateChange?.(true)} onPause={() => onPlayStateChange?.(false)} onEnded={() => { wantsPlayback.current = false; stream.controller.current?.pause(); }} onClick={togglePlay} onError={() => {
+        <video ref={videoRef} src={source} muted={muted} onLoadedMetadata={() => { applyPlaybackRate(); applyAudio(); if (stream.route === 'native' && (!activeIndex.current || activeIndex.current === initialIndex) && !clickQueue.current) void seek(position.current); }} onPlay={() => onPlayStateChange?.(true)} onPause={() => onPlayStateChange?.(false)} onEnded={() => { wantsPlayback.current = false; stream.controller.current?.pause(); }} onClick={togglePlay} onError={() => {
           if (stream.route !== 'native') return;
           discardClicks(); navigationEpoch.current++; pause(); navigating.current = false; presented.current = null;
           setNavigationError(''); setError('当前素材播放失败，请重试播放或手动生成兼容预览。');

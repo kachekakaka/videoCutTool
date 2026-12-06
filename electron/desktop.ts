@@ -15,6 +15,7 @@ import { StreamPlaybackSessionService } from '../src/main/services/StreamPlaybac
 import { CacheMaintenanceService, externalTemporaryDirectory as getExternalTmpDir } from '../src/main/services/CacheMaintenanceService';
 import { MediaLimiter, stopMediaProcesses, clearProbeCache, resolveTool, abortError, fileIdentityAsync, probeFile } from '../src/main/services/MediaTools';
 import { readMp4SeekOverlay, readMp4SeekRange, type Mp4SeekOverlay } from '../src/main/services/Mp4Index';
+import { readSavedSeekIndex, writeSavedSeekIndex } from '../src/main/services/Mp4SeekCache';
 import { inspectRepairSource, repairToMp4 } from '../src/main/services/TimelineRepairService';
 import { ProcessingRuntime } from '../src/main/services/ProcessingRuntime';
 import { TimelineRepairProgress, TimelineRepairResult } from '../src/shared/timelineRepair';
@@ -140,7 +141,7 @@ function handle(channel: string, work: (event: IpcMainInvokeEvent, ...args: any[
       if (['media:openStream', 'media:openStreamPreparation', 'media:repairTimeline'].includes(channel) && generation !== (windowPages.get(event.sender)?.generation ?? 0)) throw new Error('播放窗口已失效');
       return page ? work(event, page, ...args) : work(event, ...args);
     })();
-    if (/^(plan:|engine:|config:save$|compress:savePlan$)/.test(channel)) ipcWrites.add(task);
+    if (/^(plan:|engine:|config:save$|compress:savePlan$|media:prepareSeekIndex$)/.test(channel)) ipcWrites.add(task);
     try { return await task; }
     finally {
       ipcWrites.delete(task);
@@ -318,7 +319,16 @@ handle('config:resolveOutputPath', async (_event, videoPath: string, outputCount
 
 handle('media:registerDroppedFile', async (_event, file: string) => files.authorize(file));
 handle('media:probe', async (_event, filePath: string) => { await files.check(filePath); return prober.probe(filePath); });
-handle('media:probeBasic', async (_event, filePath: string) => { await files.check(filePath); return prober.probeBasic(filePath); });
+handle('media:probeBasic', async (_event, filePath: string) => {
+  await files.check(filePath);
+  const metadata = await prober.probeBasic(filePath);
+  const identity = metadata.sourceIdentity;
+  if (identity && /\.mp4$/i.test(filePath)) {
+    const index = await savedPreviewIndex(filePath, identity);
+    if (index) metadata.previewSeekIndex = { identity, anchors: index.anchors };
+  }
+  return metadata;
+});
 handle('media:probeKeyframes', async (event, filePath: string, id: string) => {
   requestId(id); const key = `${event.sender.id}:${id}`;
   if (scanRequests.has(key)) return scanRequests.get(key)!.promise;
@@ -329,17 +339,50 @@ handle('media:probeKeyframes', async (event, filePath: string, id: string) => {
 handle('media:cancelKeyframes', async (event, id: string) => { requestId(id); const key = `${event.sender.id}:${id}`; markCanceled(`scan:${key}`); scanRequests.get(key)?.controller.abort(); });
 handle('media:adjacentFrame', async (_event, file: string, time: number, direction: -1 | 1) => { await files.check(file); return prober.adjacentFrame(file, time, direction); });
 const previewIndexes = new Map<string, Promise<Mp4SeekOverlay | undefined>>();
+function rememberPreviewIndex(identity: string, job: Promise<Mp4SeekOverlay | undefined>) {
+  if (previewIndexes.size >= 4 && !previewIndexes.has(identity)) previewIndexes.delete(previewIndexes.keys().next().value!);
+  previewIndexes.set(identity, job);
+}
+async function indexDirectory(file: string, identity: string) {
+  const record = await prober.store.find(file);
+  return record?.identity === identity && record.kind === 'frames' && record.usable
+    ? path.join(prober.store.directory, record.id) : undefined;
+}
+async function readPreviewIndex(file: string, identity: string) {
+  const directory = await indexDirectory(file, identity);
+  if (directory) return readSavedSeekIndex(directory, identity, (await fs.promises.stat(file)).size);
+}
+async function savedPreviewIndex(file: string, identity: string) {
+  const existing = previewIndexes.get(identity);
+  if (existing) return existing;
+  const index = await readPreviewIndex(file, identity);
+  if (index && !previewIndexes.has(identity)) rememberPreviewIndex(identity, Promise.resolve(index));
+  return index;
+}
 async function previewIndex(file: string, identity: string) {
   let job = previewIndexes.get(identity);
   if (!job) {
     job = (async () => {
+      const saved = await readPreviewIndex(file, identity);
+      if (saved) return saved;
       const info = await probeFile(file, resolveTool('ffprobe', configService.getConfig().ffprobePath));
       const index = await readMp4SeekOverlay(file, info);
       if (await fileIdentityAsync(file) !== identity) throw new Error('素材已变化，请重新打开');
+      if (index) {
+        try {
+          let directory = await indexDirectory(file, identity);
+          if (!directory) {
+            // 首次远跳可能早于后台关键帧索引发布；共用现有分析任务，再向同一条记录写入补丁。
+            await prober.probeKeyframes(file);
+            directory = await indexDirectory(file, identity);
+          }
+          if (directory) await writeSavedSeekIndex(directory, identity, index);
+        } catch (error) { console.warn('预览校正索引未能保存，本次仍可使用', error); }
+        if (await fileIdentityAsync(file) !== identity) throw new Error('素材已变化，请重新打开');
+      }
       return index;
     })();
-    if (previewIndexes.size >= 4) previewIndexes.delete(previewIndexes.keys().next().value!);
-    previewIndexes.set(identity, job);
+    rememberPreviewIndex(identity, job);
     job.catch(() => { if (previewIndexes.get(identity) === job) previewIndexes.delete(identity); });
   }
   return job;

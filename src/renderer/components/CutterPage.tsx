@@ -1362,6 +1362,8 @@ export const CutterPage: React.FC<CutterPageProps> = ({
         {/* 1. 纯净视频画面视窗 / 降码画质 A/B 对比就地视窗 */}
           <div className={mainViewportMode === 'player' ? 'relative flex-1 min-h-0 flex flex-col' : 'hidden'}>
             <VideoPlayer
+              key={metadata.sourceIdentity ?? metadata.filePath}
+              savedSeekIndex={metadata.previewSeekIndex}
               ref={playerRef}
               playbackRate={playbackRate}
               volume={playbackAudio.volume}

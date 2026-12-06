@@ -47,6 +47,7 @@ export interface Segment {
 
 export interface MediaMetadata {
   sourceIdentity?: string;
+  previewSeekIndex?: { identity: string; anchors: number[] };
   filePath: string;
   fileName: string;
   durationMs: number;
