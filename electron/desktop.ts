@@ -349,6 +349,7 @@ handle('media:probeKeyframes', async (event, filePath: string, id: string) => {
 handle('media:cancelKeyframes', async (event, id: string) => { requestId(id); const key = `${event.sender.id}:${id}`; markCanceled(`scan:${key}`); scanRequests.get(key)?.controller.abort(); });
 handle('media:adjacentFrame', async (_event, file: string, time: number, direction: -1 | 1) => { await files.check(file); return prober.adjacentFrame(file, time, direction); });
 const previewIndexes = new Map<string, Promise<Mp4SeekOverlay | undefined>>();
+const previewIndexWrites = new Map<string, Promise<void>>();
 function rememberPreviewIndex(identity: string, job: Promise<Mp4SeekOverlay | undefined>) {
   if (previewIndexes.size >= 4 && !previewIndexes.has(identity)) previewIndexes.delete(previewIndexes.keys().next().value!);
   previewIndexes.set(identity, job);
@@ -384,26 +385,26 @@ async function openingPreviewIndex(file: string, identity: string, basic: Return
       console.warn('开片抽查未完成，定位时继续确认实际画面', error);
       return;
     }
-    if (index) await persistPreviewIndex(file, identity, index, signal);
+    if (signal.aborted) throw abortError();
+    if (index) savePreviewIndexInBackground(file, identity, index);
   }
   if (index && !previewIndexes.has(identity)) rememberPreviewIndex(identity, Promise.resolve(index));
   return index;
 }
-async function persistPreviewIndex(file: string, identity: string, index: Mp4SeekOverlay, signal?: AbortSignal) {
-  if (await fileIdentityAsync(file) !== identity) throw new Error('素材已变化，请重新打开');
-  try {
+function savePreviewIndexInBackground(file: string, identity: string, index: Mp4SeekOverlay) {
+  if (quitting || previewIndexWrites.has(identity)) return;
+  // 播放器直接用已校正的内存索引；保存独立于本次选片，切换视频时也能完成。
+  const write = (async () => {
+    if (await fileIdentityAsync(file) !== identity) return;
     let directory = await indexDirectory(file, identity);
     if (!directory) {
-      await prober.probeKeyframes(file, signal);
+      await prober.probeKeyframes(file);
       directory = await indexDirectory(file, identity);
     }
-    if (directory && !signal?.aborted) await writeSavedSeekIndex(directory, identity, index);
-  } catch (error) {
-    if (signal?.aborted) throw abortError();
-    console.warn('预览校正索引未能保存，本次仍可使用', error);
-  }
-  if (signal?.aborted) throw abortError();
-  if (await fileIdentityAsync(file) !== identity) throw new Error('素材已变化，请重新打开');
+    if (directory && await fileIdentityAsync(file) === identity) await writeSavedSeekIndex(directory, identity, index);
+  })().catch(error => console.warn('预览校正索引未能保存，本次仍可使用', error))
+    .finally(() => previewIndexWrites.delete(identity));
+  previewIndexWrites.set(identity, write);
 }
 async function previewIndex(file: string, identity: string) {
   let job = previewIndexes.get(identity);
@@ -414,7 +415,7 @@ async function previewIndex(file: string, identity: string) {
       const info = await probeFile(file, resolveTool('ffprobe', configService.getConfig().ffprobePath));
       const index = await readMp4SeekOverlay(file, info);
       if (await fileIdentityAsync(file) !== identity) throw new Error('素材已变化，请重新打开');
-      if (index) await persistPreviewIndex(file, identity, index);
+      if (index) savePreviewIndexInBackground(file, identity, index);
       return index;
     })();
     rememberPreviewIndex(identity, job);
@@ -829,6 +830,7 @@ app.on('before-quit', event => {
     compressionChecks.forEach(controller => controller.abort());
     repairRequests.forEach(request => request.controller.abort());
     await Promise.allSettled([...repairRequests.values()].map(request => request.promise));
+    await Promise.allSettled(previewIndexWrites.values());
     await Promise.allSettled([previewService?.shutdown(), playbackService?.shutdown(), streamPlayback?.shutdown(), cuttingEngine?.shutdown(), stopMediaProcesses(), maintenanceStartup, ...ipcWrites]);
     try {
       await stopMediaProcesses();
