@@ -15,6 +15,7 @@ function mediaTool(name, variable) {
 
 module.exports = {
   ...pkg.build,
+  asarUnpack: ['dist-electron/mp4-seek-worker.cjs'],
   extraResources: [
     { from: mediaTool('ffmpeg', 'VCT_FFMPEG_PATH'), to: 'bin/ffmpeg.exe' },
     { from: mediaTool('ffprobe', 'VCT_FFPROBE_PATH'), to: 'bin/ffprobe.exe' },

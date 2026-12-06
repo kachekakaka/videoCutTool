@@ -1,5 +1,6 @@
 import fs from 'fs';
 import type { FileHandle } from 'fs/promises';
+import { isMainThread } from 'node:worker_threads';
 import { KeyframePoint } from '../../shared/types';
 import { addTime, rational, subtractTime, timeMs } from '../../shared/mediaTime';
 import { abortError, ProbedFile } from './MediaTools';
@@ -69,7 +70,8 @@ async function readMovie(f: FileHandle, signal?: AbortSignal) {
     return movie && { ...movie, mdat: linear ? mdat : undefined };
 }
 
-function movieKeyframes(movie: Buffer, info: ProbedFile, retained?: Set<number>) {
+export type SeekMediaInfo = Pick<ProbedFile, 'streams' | 'durationMs' | 'origin'>;
+function movieKeyframes(movie: Buffer, info: SeekMediaInfo, retained?: Set<number>) {
     const top = boxes(movie), mvhd = get(top, 'mvhd'); if (!mvhd || get(top, 'mvex')) return;
     const movieScale = timeScale(mvhd, '影片时间头 (mvhd)');
     const tracks = top.filter(b => b.type === 'trak').map(b => boxes(b.data)).filter(t => { const media = get(t, 'mdia'); return media && get(boxes(media), 'hdlr')?.toString('ascii', 8, 12) === 'vide'; });
@@ -177,8 +179,8 @@ function insertRecoveryPoints(movie: Movie, sizes: Buffer, candidates: Candidate
   return { insertions: { offsets, prefix }, patches };
 }
 
-/** 仅在实际跳错画面后检查 H.264 同步样本的 NAL 头，构造预览专用的范围映射。 */
-export async function readMp4SeekOverlay(file: string, info: ProbedFile): Promise<Mp4SeekOverlay | undefined> {
+/** 开片时从前八个同步样本抽查，有异常才继续。实际跳错后的调用始终检查全部同步样本。 */
+export async function readMp4SeekOverlay(file: string, info: SeekMediaInfo | Promise<SeekMediaInfo>, screen = false): Promise<Mp4SeekOverlay | undefined> {
   const f = await fs.promises.open(file, 'r');
   try {
     const movie = await readMovie(f);
@@ -209,7 +211,8 @@ export async function readMp4SeekOverlay(file: string, info: ProbedFile): Promis
     if (!syncCount || syncCount > 500000 || !runCount || !samples || samples > 16000000 ||
       stss.length !== 8 + syncCount * 4 || sizes.length !== 12 + (fixed ? 0 : samples * 4) ||
       runs.length !== 8 + runCount * 12 || chunks.length !== 8 + chunkCount * (wide ? 8 : 4) || runs.readUInt32BE(8) !== 1) return;
-    const header = Buffer.alloc(prefix + 1), retained = new Set<number>();
+    const header = Buffer.alloc(prefix + 64), retained = new Set<number>();
+    let suspect = false;
     const fileSize = (await f.stat()).size;
     let patches: BytesPatch[] = [];
     const absolute = (box: Buffer, at: number) => movie.start + box.byteOffset - movie.data.byteOffset + at;
@@ -230,24 +233,26 @@ export async function readMp4SeekOverlay(file: string, info: ProbedFile): Promis
         const size = fixed || sizes.readUInt32BE(12 + (sample - 1) * 4);
         if (!Number.isSafeInteger(pos + size) || pos + size > fileSize) return;
         if (sync < syncCount && sample === stss.readUInt32BE(8 + sync * 4)) {
-          let cursor = pos, foundSlice = false;
-          while (cursor + header.length <= pos + size) {
-            if ((await f.read(header, 0, header.length, cursor)).bytesRead !== header.length) return;
+          let cursor = pos, foundSlice = false, inspected = 0;
+          while (cursor + prefix < pos + size) {
+            if (screen && !suspect && ++inspected > 64) return;
+            const count = Math.min(header.length, pos + size - cursor);
+            const read = isMainThread ? (await f.read(header, 0, count, cursor)).bytesRead : fs.readSync(f.fd, header, 0, count, cursor);
+            if (read !== count) return;
             const length = header.readUIntBE(0, prefix);
             if (!length || cursor + prefix + length > pos + size) return;
             const type = header[prefix] & 31;
             if (type === 1 || type === 5) {
+              if (type === 1) suspect = true;
+              if (screen && !suspect && sync + 1 === Math.min(8, syncCount)) return;
               if (type === 5) retained.add(sample);
               if ((sample === 1 || allowInterior) && type === 1 && !fixed && cursor === pos && length + prefix === size &&
                 entries[0].type === 'avc1') {
-                const first = Buffer.alloc(Math.min(length, 64));
-                if ((await f.read(first, 0, first.length, pos + prefix)).bytesRead === first.length) {
-                  const nal = recoveryNal(avc, first, prefix, sample === 1);
-                  if (nal) {
-                    marker = nal;
-                    candidates.push({ sample, pos, size });
-                    if (sample === 1 && (wide || fileSize + 8 <= 0xffffffff)) recovery = nal;
-                  }
+                const nal = recoveryNal(avc, header.subarray(prefix, count), prefix, sample === 1);
+                if (nal) {
+                  marker = nal;
+                  candidates.push({ sample, pos, size });
+                  if (sample === 1 && (wide || fileSize + 8 <= 0xffffffff)) recovery = nal;
                 }
               }
               foundSlice = true; break;
@@ -282,7 +287,7 @@ export async function readMp4SeekOverlay(file: string, info: ProbedFile): Promis
       for (const c of candidates) retained.add(c.sample);
     }
     if (!retained.size || (!insertions && !leading && retained.size === syncCount)) return;
-    const points = movieKeyframes(movie.data, info, retained);
+    const points = movieKeyframes(movie.data, await info, retained);
     if (!points?.length) return;
     // 只覆盖原 stss 的数量及有效条目。后面的保留空间不参与解码，箱体大小与所有媒体偏移不变。
     const bytes = Buffer.alloc(4 + retained.size * 4);

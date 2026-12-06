@@ -16,6 +16,7 @@ import { CacheMaintenanceService, externalTemporaryDirectory as getExternalTmpDi
 import { MediaLimiter, stopMediaProcesses, clearProbeCache, resolveTool, abortError, fileIdentityAsync, probeFile } from '../src/main/services/MediaTools';
 import { previewExtraBytes, readMp4SeekOverlay, readMp4SeekRange, type Mp4SeekOverlay } from '../src/main/services/Mp4Index';
 import { readSavedSeekIndex, writeSavedSeekIndex } from '../src/main/services/Mp4SeekCache';
+import { screenMp4 } from './screenMp4';
 import { inspectRepairSource, repairToMp4 } from '../src/main/services/TimelineRepairService';
 import { ProcessingRuntime } from '../src/main/services/ProcessingRuntime';
 import { TimelineRepairProgress, TimelineRepairResult } from '../src/shared/timelineRepair';
@@ -141,7 +142,7 @@ function handle(channel: string, work: (event: IpcMainInvokeEvent, ...args: any[
       if (['media:openStream', 'media:openStreamPreparation', 'media:repairTimeline'].includes(channel) && generation !== (windowPages.get(event.sender)?.generation ?? 0)) throw new Error('播放窗口已失效');
       return page ? work(event, page, ...args) : work(event, ...args);
     })();
-    if (/^(plan:|engine:|config:save$|compress:savePlan$|media:prepareSeekIndex$)/.test(channel)) ipcWrites.add(task);
+    if (/^(plan:|engine:|config:save$|compress:savePlan$|media:(probeBasic|prepareSeekIndex)$)/.test(channel)) ipcWrites.add(task);
     try { return await task; }
     finally {
       ipcWrites.delete(task);
@@ -319,15 +320,24 @@ handle('config:resolveOutputPath', async (_event, videoPath: string, outputCount
 
 handle('media:registerDroppedFile', async (_event, file: string) => files.authorize(file));
 handle('media:probe', async (_event, filePath: string) => { await files.check(filePath); return prober.probe(filePath); });
-handle('media:probeBasic', async (_event, filePath: string) => {
-  await files.check(filePath);
-  const metadata = await prober.probeBasic(filePath);
-  const identity = metadata.sourceIdentity;
-  if (identity && /\.mp4$/i.test(filePath)) {
-    const index = await savedPreviewIndex(filePath, identity);
+let openingMp4: AbortController | undefined;
+handle('media:probeBasic', async (_event, input: string) => {
+  const file = await files.check(input);
+  openingMp4?.abort();
+  if (!/\.mp4$/i.test(file)) return prober.probeBasic(file);
+  const controller = openingMp4 = new AbortController();
+  try {
+    const identity = await fileIdentityAsync(file);
+    const basic = prober.probeBasic(file, controller.signal);
+    const [metadata, index] = await Promise.all([basic, openingPreviewIndex(file, identity, basic, controller.signal)]);
+    if (controller.signal.aborted) throw abortError();
+    if (metadata.sourceIdentity !== identity || await fileIdentityAsync(file) !== identity) throw new Error('素材已变化，请重新打开');
     if (index) metadata.previewSeekIndex = { identity, anchors: index.anchors };
+    return metadata;
+  } finally {
+    controller.abort();
+    if (openingMp4 === controller) openingMp4 = undefined;
   }
-  return metadata;
 });
 handle('media:probeKeyframes', async (event, filePath: string, id: string) => {
   requestId(id); const key = `${event.sender.id}:${id}`;
@@ -352,17 +362,48 @@ async function readPreviewIndex(file: string, identity: string) {
   const directory = await indexDirectory(file, identity);
   if (directory) return readSavedSeekIndex(directory, identity, (await fs.promises.stat(file)).size);
 }
-async function savedPreviewIndex(file: string, identity: string) {
+async function openingPreviewIndex(file: string, identity: string, basic: ReturnType<KeyframeProber['probeBasic']>, signal: AbortSignal) {
   const existing = previewIndexes.get(identity);
   if (existing) return existing;
   const directory = await indexDirectory(file, identity);
-  if (!directory) return;
-  const index = await readSavedSeekIndex(directory, identity, (await fs.promises.stat(file)).size);
+  let index = directory ? await readSavedSeekIndex(directory, identity, (await fs.promises.stat(file)).size) : undefined;
+  if (signal.aborted) throw abortError();
   // 仅对已知用过校正的素材，在重新打开时建立新版索引。
-  if (!index && await fs.promises.access(path.join(directory, 'preview-seek-v1.bin')).then(() => true, () => false))
+  if (!index && directory && await fs.promises.access(path.join(directory, 'preview-seek-v1.bin')).then(() => true, () => false))
     return previewIndex(file, identity);
+  if (!index) {
+    const workerPath = path.join(app.isPackaged ? app.getAppPath() + '.unpacked' : app.getAppPath(), 'dist-electron', 'mp4-seek-worker.cjs');
+    try {
+      const getInfo = () => basic.then(meta => {
+        if (meta.sourceIdentity !== identity || !meta.timeOrigin || !meta.streams) throw new Error('起播抽查缺少有效素材信息');
+        return { durationMs: meta.durationMs, origin: meta.timeOrigin, streams: meta.streams };
+      });
+      index = await screenMp4(workerPath, file, getInfo, signal);
+    } catch (error) {
+      if (signal.aborted) throw abortError();
+      console.warn('开片抽查未完成，定位时继续确认实际画面', error);
+      return;
+    }
+    if (index) await persistPreviewIndex(file, identity, index, signal);
+  }
   if (index && !previewIndexes.has(identity)) rememberPreviewIndex(identity, Promise.resolve(index));
   return index;
+}
+async function persistPreviewIndex(file: string, identity: string, index: Mp4SeekOverlay, signal?: AbortSignal) {
+  if (await fileIdentityAsync(file) !== identity) throw new Error('素材已变化，请重新打开');
+  try {
+    let directory = await indexDirectory(file, identity);
+    if (!directory) {
+      await prober.probeKeyframes(file, signal);
+      directory = await indexDirectory(file, identity);
+    }
+    if (directory && !signal?.aborted) await writeSavedSeekIndex(directory, identity, index);
+  } catch (error) {
+    if (signal?.aborted) throw abortError();
+    console.warn('预览校正索引未能保存，本次仍可使用', error);
+  }
+  if (signal?.aborted) throw abortError();
+  if (await fileIdentityAsync(file) !== identity) throw new Error('素材已变化，请重新打开');
 }
 async function previewIndex(file: string, identity: string) {
   let job = previewIndexes.get(identity);
@@ -373,18 +414,7 @@ async function previewIndex(file: string, identity: string) {
       const info = await probeFile(file, resolveTool('ffprobe', configService.getConfig().ffprobePath));
       const index = await readMp4SeekOverlay(file, info);
       if (await fileIdentityAsync(file) !== identity) throw new Error('素材已变化，请重新打开');
-      if (index) {
-        try {
-          let directory = await indexDirectory(file, identity);
-          if (!directory) {
-            // 首次远跳可能早于后台关键帧索引发布；共用现有分析任务，再向同一条记录写入补丁。
-            await prober.probeKeyframes(file);
-            directory = await indexDirectory(file, identity);
-          }
-          if (directory) await writeSavedSeekIndex(directory, identity, index);
-        } catch (error) { console.warn('预览校正索引未能保存，本次仍可使用', error); }
-        if (await fileIdentityAsync(file) !== identity) throw new Error('素材已变化，请重新打开');
-      }
+      if (index) await persistPreviewIndex(file, identity, index);
       return index;
     })();
     rememberPreviewIndex(identity, job);
@@ -425,7 +455,10 @@ async function openStreamSession(event: IpcMainInvokeEvent, file: string, id: st
   return preparation ? streamPlayback.openPreparation(event.sender.id, file, id) : streamPlayback.open(event.sender.id, file, id);
 }
 handle('media:openStream', (event, file: string, id: string) => openStreamSession(event, file, id, false));
-handle('media:openStreamPreparation', (event, file: string, id: string) => openStreamSession(event, file, id, true));
+handle('media:openStreamPreparation', (event, file: string, id: string) => {
+  openingMp4?.abort();
+  return openStreamSession(event, file, id, true);
+});
 handle('media:streamPreparation', async (event, id: string) => { requestId(id); return streamPlayback.preparation(event.sender.id, id); });
 handle('media:streamStatus', async (event, id: string) => { requestId(id); return streamPlayback.status(event.sender.id, id); });
 handle('media:streamProgress', async (event, id: string) => { requestId(id); return streamPlayback.progress(event.sender.id, id); });
@@ -789,6 +822,7 @@ let quitting = false;
 app.on('before-quit', event => {
   if (quitting) return;
   event.preventDefault(); quitting = true;
+  openingMp4?.abort();
   void (async () => {
     await startup;
     scanRequests.forEach(request => request.controller.abort());

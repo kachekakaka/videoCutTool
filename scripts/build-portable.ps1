@@ -59,6 +59,7 @@ try {
   & $compiler /target:exe /optimize+ /reference:System.Web.Extensions.dll "/out:$candidateCli" (Join-Path $PSScriptRoot 'cli-launcher.cs')
   if ($LASTEXITCODE -ne 0) { throw 'CLI 启动器编译失败，旧便携版本保持原状' }
   Require-File $candidateCli
+  Require-File (Join-Path $candidateApp 'resources/app.asar.unpacked/dist-electron/mp4-seek-worker.cjs')
   foreach ($file in @($candidateLauncher, (Join-Path $candidateApp 'VideoCutTool.exe'), (Join-Path $candidateApp 'resources/app.asar'), (Join-Path $candidateApp 'resources/bin/ffmpeg.exe'), (Join-Path $candidateApp 'resources/bin/ffprobe.exe'))) { Require-File $file }
   & node -e "const a=require('@electron/asar');const p=require('path');const f=a.listPackage(p.join(process.argv[1],'resources/app.asar'));for(const x of ['/dist/index.html','/dist-electron/main.js','/dist-electron/preload.cjs'])if(!f.some(y=>y.replaceAll(String.fromCharCode(92),'/')===x))throw Error('Missing '+x)" $candidateApp
   if ($LASTEXITCODE -ne 0) { throw '应用内容验证失败，旧便携版本保持原状' }

@@ -25,6 +25,13 @@ export default defineConfig({
         },
       },
       {
+        entry: 'electron/mp4-seek-worker.ts',
+        onstart() {},
+        vite: {
+          build: { target: 'node20', rollupOptions: { output: [{ format: 'cjs', entryFileNames: 'mp4-seek-worker.cjs', inlineDynamicImports: true }] } },
+        },
+      },
+      {
         entry: 'electron/preload.ts',
         onstart(options) {
           // 首次启动也可能由 preload 构建触发，不能走 reload 内部的默认启动参数。
