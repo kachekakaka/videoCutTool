@@ -3,7 +3,9 @@ import type { FileHandle } from 'fs/promises';
 import { KeyframePoint } from '../../shared/types';
 import { addTime, rational, subtractTime, timeMs } from '../../shared/mediaTime';
 import { abortError, ProbedFile } from './MediaTools';
-import { leadingRecoveryNal } from './H264RecoveryPoint';
+import { recoveryNal } from './H264RecoveryPoint';
+import { precedingOffsets, type BytesPatch, type Mp4SeekOverlay } from './Mp4SeekRange';
+export { previewExtraBytes, readMp4SeekRange, type Mp4SeekOverlay } from './Mp4SeekRange';
 
 type Box = { type: string; data: Buffer };
 function boxes(data: Buffer): Box[] {
@@ -40,6 +42,7 @@ export async function readMp4Keyframes(file: string, info: ProbedFile, signal?: 
 async function readMovie(f: FileHandle, signal?: AbortSignal) {
     const size = (await f.stat()).size, h = Buffer.alloc(16);
     let movie: { data: Buffer; start: number } | undefined;
+    let mdat: { start: number; length: number } | undefined, linear = true;
     await f.read(h, 0, 16, 0);
     if (!['ftyp', 'moov', 'free', 'wide', 'mdat'].includes(h.toString('ascii', 4, 8))) return;
     for (let at = 0; at < size;) {
@@ -50,6 +53,11 @@ async function readMovie(f: FileHandle, signal?: AbortSignal) {
       if (!length) length = size - at;
       if (!Number.isSafeInteger(length) || length < head || at + length > size) throw new Error('MP4 区块长度错误');
       const type = h.toString('ascii', 4, 8); if (type === 'moof') return;
+      if (!['ftyp', 'moov', 'free', 'wide', 'skip', 'mdat'].includes(type)) linear = false;
+      if (type === 'mdat') {
+        if (mdat || head !== 8) linear = false;
+        mdat = { start: at, length };
+      }
       if (type === 'moov') {
         if (movie || length > 64 * 1024 ** 2) return;
         const data = Buffer.alloc(length - head);
@@ -58,7 +66,7 @@ async function readMovie(f: FileHandle, signal?: AbortSignal) {
       }
       at += length;
     }
-    return movie;
+    return movie && { ...movie, mdat: linear ? mdat : undefined };
 }
 
 function movieKeyframes(movie: Buffer, info: ProbedFile, retained?: Set<number>) {
@@ -118,32 +126,55 @@ function movieKeyframes(movie: Buffer, info: ProbedFile, retained?: Set<number>)
     return points;
 }
 
-type BytesPatch = { start: number; bytes: Buffer };
-type LeadingChunk = { header: Buffer; sourceStart: number; sourceLength: number };
-export type Mp4SeekOverlay = { patches: BytesPatch[]; leading?: LeadingChunk; anchors: number[] };
+type Movie = NonNullable<Awaited<ReturnType<typeof readMovie>>>;
+type Candidate = { sample: number; pos: number; size: number };
 
-/** 虚拟文件末尾的 mdat 复用原片的第一个视频块，仅在第一帧前增加恢复标记。 */
-export async function* readMp4SeekRange(file: string, index: Mp4SeekOverlay, size: number, start: number, end: number) {
-  if (start < size) {
-    let pos = start;
-    for await (const data of fs.createReadStream(file, { start, end: Math.min(end, size - 1) })) {
-      const chunk = data as Buffer;
-      for (const patch of index.patches) {
-        const first = Math.max(pos, patch.start), last = Math.min(pos + chunk.length, patch.start + patch.bytes.length);
-        if (first < last) patch.bytes.copy(chunk, first - pos, first - patch.start, last - patch.start);
-      }
-      pos += chunk.length;
-      yield chunk;
+/** 只调整普通单 mdat 内本地音视频轨的块偏移；媒体仍按原顺序顺读。 */
+function insertRecoveryPoints(movie: Movie, sizes: Buffer, candidates: Candidate[], prefix: Buffer) {
+  const mdat = movie.mdat;
+  if (!mdat || !candidates.length) return;
+  const offsets = candidates.map(c => c.pos).sort((a, b) => a - b);
+  if (offsets.some((pos, i) => i > 0 && pos === offsets[i - 1]) ||
+      candidates.some(c => c.pos < mdat.start + 8 || c.pos + c.size > mdat.start + mdat.length || c.size + prefix.length > 0xffffffff)) return;
+  const expanded = mdat.length + offsets.length * prefix.length;
+  if (expanded > 0xffffffff) return;
+  const absolute = (b: Buffer) => movie.start + b.byteOffset - movie.data.byteOffset;
+  const length = Buffer.alloc(4); length.writeUInt32BE(expanded);
+  const patches: BytesPatch[] = [{ start: mdat.start, bytes: length }];
+  let budget = sizes.length;
+  const top = boxes(movie.data);
+  if (get(top, 'meta')) return;
+  for (const track of top.filter(b => b.type === 'trak')) {
+    const mdia = get(boxes(track.data), 'mdia');
+    if (!mdia) return;
+    const media = boxes(mdia), minf = get(media, 'minf');
+    if (!minf || !['vide','soun'].includes(get(media, 'hdlr')?.toString('ascii', 8, 12) ?? '')) return;
+    const mediaInfo = boxes(minf), stbl = get(mediaInfo, 'stbl'), dinf = get(mediaInfo, 'dinf');
+    const dref = dinf && get(boxes(dinf), 'dref');
+    if (!stbl || !dref || dref.length < 8 || dref.readUInt32BE(4) !== 1) return;
+    const refs = boxes(dref.subarray(8));
+    if (refs.length !== 1 || refs[0].type !== 'url ' || refs[0].data.length !== 4 || refs[0].data.readUInt32BE() !== 1) return;
+    const table = boxes(stbl);
+    if (get(table, 'saio') || get(table, 'saiz')) return;
+    const locations = table.filter(b => b.type === 'stco' || b.type === 'co64');
+    if (locations.length !== 1) return;
+    const { data, type } = locations[0], width = type === 'co64' ? 8 : 4;
+    budget += data.length;
+    if (budget > 16 * 1024 ** 2 || data.length < 8 || data.length !== 8 + width * data.readUInt32BE(4)) return;
+    const updated = Buffer.from(data.subarray(8));
+    for (let i = 0; i < updated.length; i += width) {
+      const old = width === 8 ? Number(updated.readBigUInt64BE(i)) : updated.readUInt32BE(i);
+      if (old < mdat.start + 8 || old >= mdat.start + mdat.length) return;
+      const next = old + precedingOffsets(offsets, old) * prefix.length;
+      if (!Number.isSafeInteger(next) || (width === 4 && next > 0xffffffff)) return;
+      if (width === 8) updated.writeBigUInt64BE(BigInt(next), i); else updated.writeUInt32BE(next, i);
     }
+    if (updated.length) patches.push({ start: absolute(data) + 8, bytes: updated });
   }
-  if (!index.leading || end < size) return;
-  const { header, sourceStart, sourceLength } = index.leading;
-  const payload = size + header.length;
-  if (start < payload) yield header.subarray(Math.max(0, start - size), Math.min(header.length, end - size + 1));
-  if (end >= payload) yield* fs.createReadStream(file, {
-    start: sourceStart + Math.max(0, start - payload),
-    end: sourceStart + Math.min(sourceLength - 1, end - payload),
-  });
+  const updatedSizes = Buffer.from(sizes.subarray(12));
+  for (const c of candidates) updatedSizes.writeUInt32BE(c.size + prefix.length, (c.sample - 1) * 4);
+  patches.push({ start: absolute(sizes) + 12, bytes: updatedSizes });
+  return { insertions: { offsets, prefix }, patches };
 }
 
 /** 仅在实际跳错画面后检查 H.264 同步样本的 NAL 头，构造预览专用的范围映射。 */
@@ -180,10 +211,14 @@ export async function readMp4SeekOverlay(file: string, info: ProbedFile): Promis
       runs.length !== 8 + runCount * 12 || chunks.length !== 8 + chunkCount * (wide ? 8 : 4) || runs.readUInt32BE(8) !== 1) return;
     const header = Buffer.alloc(prefix + 1), retained = new Set<number>();
     const fileSize = (await f.stat()).size;
-    const patches: BytesPatch[] = [];
+    let patches: BytesPatch[] = [];
     const absolute = (box: Buffer, at: number) => movie.start + box.byteOffset - movie.data.byteOffset + at;
-    let leading: LeadingChunk | undefined;
+    let leading: Mp4SeekOverlay['leading'];
+    let insertions: Mp4SeekOverlay['insertions'];
     let recovery: Buffer | undefined;
+    const candidates: Candidate[] = [];
+    let marker: Buffer | undefined;
+    const allowInterior = movie.mdat && !get(table, 'ctts') && !get(table, 'sbgp') && !get(table, 'sgpd');
     let sample = 1, run = 0, sync = 0;
     for (let chunk = 1; chunk <= chunkCount; chunk++) {
       if (run + 1 < runCount && runs.readUInt32BE(8 + (run + 1) * 12) === chunk) run++;
@@ -203,11 +238,17 @@ export async function readMp4SeekOverlay(file: string, info: ProbedFile): Promis
             const type = header[prefix] & 31;
             if (type === 1 || type === 5) {
               if (type === 5) retained.add(sample);
-              if (sample === 1 && type === 1 && !fixed && cursor === pos && length + prefix === size &&
-                entries[0].type === 'avc1' && (wide || fileSize + 8 <= 0xffffffff)) {
+              if ((sample === 1 || allowInterior) && type === 1 && !fixed && cursor === pos && length + prefix === size &&
+                entries[0].type === 'avc1') {
                 const first = Buffer.alloc(Math.min(length, 64));
-                if ((await f.read(first, 0, first.length, pos + prefix)).bytesRead === first.length)
-                  recovery = leadingRecoveryNal(avc, first, prefix);
+                if ((await f.read(first, 0, first.length, pos + prefix)).bytesRead === first.length) {
+                  const nal = recoveryNal(avc, first, prefix, sample === 1);
+                  if (nal) {
+                    marker = nal;
+                    candidates.push({ sample, pos, size });
+                    if (sample === 1 && (wide || fileSize + 8 <= 0xffffffff)) recovery = nal;
+                  }
+                }
               }
               foundSlice = true; break;
             }
@@ -232,7 +273,15 @@ export async function readMp4SeekOverlay(file: string, info: ProbedFile): Promis
         }
       }
     }
-    if (sample !== samples + 1 || sync !== syncCount || !retained.size || (!leading && retained.size === syncCount)) return;
+    if (sample !== samples + 1 || sync !== syncCount) return;
+    const layout = marker && insertRecoveryPoints(movie, sizes, candidates, marker);
+    if (layout) {
+      patches = layout.patches;
+      insertions = layout.insertions;
+      leading = undefined;
+      for (const c of candidates) retained.add(c.sample);
+    }
+    if (!retained.size || (!insertions && !leading && retained.size === syncCount)) return;
     const points = movieKeyframes(movie.data, info, retained);
     if (!points?.length) return;
     // 只覆盖原 stss 的数量及有效条目。后面的保留空间不参与解码，箱体大小与所有媒体偏移不变。
@@ -241,6 +290,7 @@ export async function readMp4SeekOverlay(file: string, info: ProbedFile): Promis
     let at = 4;
     for (const index of [...retained].sort((a, b) => a - b)) { bytes.writeUInt32BE(index, at); at += 4; }
     patches.push({ start: absolute(stss, 4), bytes });
-    return { patches, leading, anchors: points.map(point => point.timeMs) };
+    patches.sort((a, b) => a.start - b.start);
+    return { patches, leading, insertions, anchors: points.map(point => point.timeMs) };
   } finally { await f.close(); }
 }

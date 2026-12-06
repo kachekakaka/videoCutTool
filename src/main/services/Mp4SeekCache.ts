@@ -7,7 +7,7 @@ import { promisify } from 'util';
 import type { Mp4SeekOverlay } from './Mp4Index';
 
 const compress = promisify(gzip), decompress = promisify(gunzip);
-const filename = 'preview-seek-v1.bin';
+const filename = 'preview-seek-v2.bin';
 const limit = 32 * 1024 * 1024;
 
 // 只接受构建器能生成的字节范围。预览补丁始终绑定同一份原片，损坏时走原有的画面确认流程。
@@ -20,9 +20,16 @@ function valid(index: Mp4SeekOverlay, size: number) {
       leading.sourceLength < 1 || leading.sourceStart + leading.sourceLength > size ||
       leading.header.toString('ascii', 4, 8) !== 'mdat' ||
       leading.header.readUInt32BE() !== leading.header.length + leading.sourceLength)) return false;
-  return Array.isArray(index.patches) && index.patches.length === (leading ? 3 : 1) &&
-    index.patches.every(p => Number.isSafeInteger(p.start) && p.start >= 0 && Buffer.isBuffer(p.bytes) &&
-      p.bytes.length > 0 && p.bytes.length <= 2000004 && p.start + p.bytes.length <= size);
+  const inserted = index.insertions;
+  if (inserted && (leading || !Buffer.isBuffer(inserted.prefix) ||
+      inserted.prefix.length < 6 || inserted.prefix.length > 9 ||
+      !Array.isArray(inserted.offsets) || !inserted.offsets.length || inserted.offsets.length > 500000 ||
+      inserted.offsets.some((pos, i) => !Number.isSafeInteger(pos) || pos < 0 || pos >= size ||
+        (i > 0 && pos <= inserted.offsets[i - 1])))) return false;
+  return Array.isArray(index.patches) && (inserted ? index.patches.length >= 4 : index.patches.length === (leading ? 3 : 1)) &&
+    index.patches.every((p, i, all) => Number.isSafeInteger(p.start) && p.start >= 0 && Buffer.isBuffer(p.bytes) &&
+      p.bytes.length > 0 && p.start + p.bytes.length <= size &&
+      (i === 0 || p.start >= all[i - 1].start + all[i - 1].bytes.length));
 }
 
 export async function readSavedSeekIndex(directory: string, identity: string, size: number): Promise<Mp4SeekOverlay | undefined> {

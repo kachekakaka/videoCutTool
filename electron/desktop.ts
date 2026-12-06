@@ -14,7 +14,7 @@ import { PlaybackPreviewService } from '../src/main/services/PlaybackPreviewServ
 import { StreamPlaybackSessionService } from '../src/main/services/StreamPlaybackSessionService';
 import { CacheMaintenanceService, externalTemporaryDirectory as getExternalTmpDir } from '../src/main/services/CacheMaintenanceService';
 import { MediaLimiter, stopMediaProcesses, clearProbeCache, resolveTool, abortError, fileIdentityAsync, probeFile } from '../src/main/services/MediaTools';
-import { readMp4SeekOverlay, readMp4SeekRange, type Mp4SeekOverlay } from '../src/main/services/Mp4Index';
+import { previewExtraBytes, readMp4SeekOverlay, readMp4SeekRange, type Mp4SeekOverlay } from '../src/main/services/Mp4Index';
 import { readSavedSeekIndex, writeSavedSeekIndex } from '../src/main/services/Mp4SeekCache';
 import { inspectRepairSource, repairToMp4 } from '../src/main/services/TimelineRepairService';
 import { ProcessingRuntime } from '../src/main/services/ProcessingRuntime';
@@ -355,7 +355,12 @@ async function readPreviewIndex(file: string, identity: string) {
 async function savedPreviewIndex(file: string, identity: string) {
   const existing = previewIndexes.get(identity);
   if (existing) return existing;
-  const index = await readPreviewIndex(file, identity);
+  const directory = await indexDirectory(file, identity);
+  if (!directory) return;
+  const index = await readSavedSeekIndex(directory, identity, (await fs.promises.stat(file)).size);
+  // 仅对已知用过校正的素材，在重新打开时建立新版索引。
+  if (!index && await fs.promises.access(path.join(directory, 'preview-seek-v1.bin')).then(() => true, () => false))
+    return previewIndex(file, identity);
   if (index && !previewIndexes.has(identity)) rememberPreviewIndex(identity, Promise.resolve(index));
   return index;
 }
@@ -699,8 +704,7 @@ const startup = app.whenReady().then(async () => {
       if (identity && identity !== await fileIdentityAsync(filePath)) return new Response('素材已变化', { status: 409 });
       const overlay = identity ? await previewIndex(filePath, identity) : undefined;
       if (identity && !overlay) return new Response('预览索引不可用', { status: 409 });
-      const leading = overlay?.leading;
-      const totalSize = stat.size + (leading ? leading.header.length + leading.sourceLength : 0);
+      const totalSize = stat.size + (overlay ? previewExtraBytes(overlay) : 0);
       const readRange = async (start: number, end: number) => {
         const release = await maintenance.pin(filePath);
         const stream = overlay
