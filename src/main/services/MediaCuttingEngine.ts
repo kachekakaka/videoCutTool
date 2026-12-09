@@ -515,7 +515,7 @@ cancelActivePlan(id: string): Promise<ExecutionCancelResult> {
     } finally {
       this.clearRun(run);
       this.stateChanged();
-      if (cleanupSuccess) this.startDrain();
+      this.startDrain();
     }
 
     if (!cleanupSuccess) return { success: false, message };

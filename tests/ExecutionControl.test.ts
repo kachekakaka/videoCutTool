@@ -130,13 +130,23 @@ async function startBlockingTask(
 /** 模拟创建真实受管任务目录并挂起等待取消的执行器，避免各停止用例重复样板。 */
 function mockAbortableTaskDir(
   ctx: Awaited<ReturnType<typeof createFixture>>,
-  options: { withTempSlice?: boolean; abortDelayMs?: number; onAbortComplete?: () => void } = {},
+  options: {
+    withTempSlice?: boolean;
+    abortDelayMs?: number;
+    onAbortComplete?: () => void;
+    blockTitle?: string;
+    onExecuted?: (title: string) => void;
+  } = {},
 ) {
   const taskDirCreated = deferred<string>();
   const runDeferred = deferred<void>();
   vi.spyOn(ctx.engine as any, 'executionSnapshot').mockImplementation((_tracker: any, onTaskDir?: any) => ({
     ffprobePath: 'ffprobe',
-    executeSnapshot: async (_data: any, signal?: AbortSignal) => {
+    executeSnapshot: async (data: any, signal?: AbortSignal) => {
+      options.onExecuted?.(data.plan.title);
+      if (options.blockTitle && data.plan.title !== options.blockTitle) {
+        return { success: true, outputPath: path.join(ctx.directory, `${data.plan.title}.mp4`) };
+      }
       const taskDir = await ctx.maintenance.create(path.join(ctx.slices, 'managed'), 'task', '');
       if (options.withTempSlice) {
         const tempSlice = path.join(taskDir, 'slice_0.mp4');
@@ -155,6 +165,30 @@ function mockAbortableTaskDir(
     },
   }));
   return { taskDirCreated: taskDirCreated.promise };
+}
+
+/** 启动可中断的任务 A 并将任务 B 排入队列，供清理失败后的调度回归用例复用。 */
+async function startAbortableAWithQueuedB(
+  ctx: Awaited<ReturnType<typeof createFixture>>,
+  options: { pauseBeforeB?: boolean; withTempSlice?: boolean } = {},
+) {
+  const planA = ctx.makeRecord('plan-a-clean-fail', '任务 A');
+  const planB = ctx.makeRecord('plan-b-queued', '任务 B');
+  await ctx.planManager.savePlan(planA);
+  await ctx.planManager.savePlan(planB);
+  const executed: string[] = [];
+  const { taskDirCreated } = mockAbortableTaskDir(ctx, {
+    withTempSlice: options.withTempSlice,
+    blockTitle: planA.title,
+    onExecuted: title => executed.push(title),
+  });
+  await ctx.planManager.executePlan(planA.id);
+  const taskDirA = await taskDirCreated;
+  if (options.pauseBeforeB) await ctx.planManager.pauseQueue();
+  await ctx.planManager.executePlan(planB.id);
+  expect(ctx.engine.getActivePlanId()).toBe(planA.id);
+  expect((await ctx.planManager.getPlan(planB.id))?.status).toBe('queued');
+  return { planA, planB, taskDirA, executed };
 }
 
 /** 真实发布与保存故障夹具，供执行停止保护待保存结果用例复用。 */
@@ -779,6 +813,78 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
       }
     });
 
+    it('停止 A 且清理失败但失败状态保存成功后，自动派发且仅执行一次排队中的 B，A 不重跑', async () => {
+      const ctx = await createFixture();
+      try {
+        const { planA, planB, taskDirA, executed } = await startAbortableAWithQueuedB(ctx, { withTempSlice: true });
+        // 写入未登记文件，触发真实物理清理失败并保留资产登记与诊断，不拦截后续任务的清理。
+        await fs.promises.writeFile(path.join(taskDirA, 'unregistered.tmp'), '模拟无法清理的残留文件');
+
+        const cancelResult = await ctx.planManager.cancelPlan(planA.id);
+        expect(cancelResult).toMatchObject({
+          success: false,
+          message: expect.stringContaining('临时资产目录物理清理失败'),
+        });
+
+        await vi.waitFor(async () => expect((await ctx.planManager.getPlan(planB.id))?.status).toBe('completed'));
+        await vi.waitFor(() => expect(ctx.engine.getActivePlanId()).toBeNull());
+
+        const recordA = await ctx.planManager.getPlan(planA.id);
+        expect(recordA?.status).toBe('failed');
+        expect(recordA?.error).toContain('临时文件清理未完成');
+        expect(executed).toEqual([planA.title, planB.title]);
+        expect(ctx.engine.getState().queuedIds).toEqual([]);
+        await expect(fs.promises.stat(taskDirA)).resolves.toBeTruthy();
+        const managedFiles = await fs.promises.readdir(path.dirname(taskDirA));
+        expect(managedFiles.some(name => /^\.vct-entry-.*\.json$/.test(name))).toBe(true);
+        expect(ctx.maintenance.issues.some(issue => issue.path === taskDirA)).toBe(true);
+      } finally {
+        await ctx.cleanup();
+      }
+    });
+
+    it('队列已暂停时停止 A 且清理失败，不自动派发排队中的 B', async () => {
+      const ctx = await createFixture();
+      try {
+        const { planA, planB, taskDirA, executed } = await startAbortableAWithQueuedB(ctx, { pauseBeforeB: true });
+        vi.spyOn(ctx.maintenance, 'abandonAndSweep').mockImplementation(async dir => dir !== taskDirA);
+
+        const cancelResult = await ctx.planManager.cancelPlan(planA.id);
+        expect(cancelResult).toMatchObject({
+          success: false,
+          message: expect.stringContaining('临时资产目录物理清理失败'),
+        });
+        expect((await ctx.planManager.getPlan(planA.id))?.status).toBe('failed');
+        expect((await ctx.planManager.getPlan(planB.id))?.status).toBe('queued');
+        expect(ctx.engine.getState()).toMatchObject({ queuePaused: true, queuedIds: [planB.id], activePlanId: null });
+        expect(executed).toEqual([planA.title]);
+      } finally {
+        await ctx.cleanup();
+      }
+    });
+
+    it('全部停止时 A 清理失败记录 failed，排队中的 B 退回 ready 且不误派发', async () => {
+      const ctx = await createFixture();
+      try {
+        const { planA, planB, taskDirA, executed } = await startAbortableAWithQueuedB(ctx);
+        vi.spyOn(ctx.maintenance, 'abandonAndSweep').mockImplementation(async dir => dir !== taskDirA);
+
+        const cancelAllResult = await ctx.planManager.cancelAllPlans();
+        expect(cancelAllResult).toMatchObject({
+          success: false,
+          activeCancelled: false,
+          dequeuedCount: 1,
+          failedPlanIds: [planA.id],
+        });
+        expect((await ctx.planManager.getPlan(planA.id))?.status).toBe('failed');
+        expect((await ctx.planManager.getPlan(planB.id))?.status).toBe('ready');
+        expect(ctx.engine.getState()).toMatchObject({ queuedIds: [], activePlanId: null });
+        expect(executed).toEqual([planA.title]);
+      } finally {
+        await ctx.cleanup();
+      }
+    });
+
     it('资源释放失败时禁止继续物理清理并报告成功', async () => {
       const ctx = await createFixture();
       try {
@@ -842,13 +948,10 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
       }
     });
 
-    it('临时目录清理失败且 failed 持久化失败，进入存储保护并在恢复后通过重试落盘而不自动重跑', async () => {
+    it.each(['运行中', '已暂停'] as const)('临时目录清理失败且 failed 持久化失败时阻塞 B，重试保存成功后按队列状态（%s）派发且不重跑 A', async mode => {
       const ctx = await createFixture();
       try {
-        const planA = ctx.makeRecord('plan-clean-persist-fail', '清理且落盘双失败任务');
-        await ctx.planManager.savePlan(planA);
-
-        const { taskDirCreated } = mockAbortableTaskDir(ctx);
+        const { planA, planB, executed } = await startAbortableAWithQueuedB(ctx, { pauseBeforeB: mode === '已暂停' });
         vi.spyOn(ctx.maintenance, 'abandonAndSweep').mockResolvedValue(false);
 
         let failFailedSave = true;
@@ -860,16 +963,14 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
           return originalSave(rec);
         });
 
-        void ctx.planManager.executePlan(planA.id);
-        await taskDirCreated;
-        expect(ctx.engine.getActivePlanId()).toBe(planA.id);
-
         const cancelResult = await ctx.planManager.cancelPlan(planA.id);
         expect(cancelResult.success).toBe(false);
         expect(cancelResult.message).toContain('临时资产目录物理清理失败且方案状态保存失败');
         expect(ctx.engine.getState().storageError).toContain('临时资产目录物理清理失败且方案状态保存失败');
         expect(ctx.engine.getActivePlanId()).toBeNull();
         expect(ctx.engine.getCurrentRunId()).toBeNull();
+        expect((await ctx.planManager.getPlan(planB.id))?.status).toBe('queued');
+        expect(executed).toEqual([planA.title]);
 
         failFailedSave = false;
         await ctx.engine.retryPendingWrites();
@@ -877,7 +978,16 @@ describe('任务执行停止、队列暂停与手动优先调度 (ExecutionContr
         const record = await ctx.planManager.getPlan(planA.id);
         expect(record?.status).toBe('failed');
         expect(record?.error).toContain('临时文件清理未完成，请重试');
-        expect(ctx.engine.getActivePlanId()).toBeNull();
+        if (mode === '运行中') {
+          await vi.waitFor(async () => expect((await ctx.planManager.getPlan(planB.id))?.status).toBe('completed'));
+          await vi.waitFor(() => expect(ctx.engine.getActivePlanId()).toBeNull());
+          expect(executed).toEqual([planA.title, planB.title]);
+          expect(ctx.engine.getState().queuedIds).toEqual([]);
+        } else {
+          expect((await ctx.planManager.getPlan(planB.id))?.status).toBe('queued');
+          expect(executed).toEqual([planA.title]);
+          expect(ctx.engine.getState()).toMatchObject({ queuePaused: true, queuedIds: [planB.id], activePlanId: null });
+        }
       } finally {
         await ctx.cleanup();
       }
