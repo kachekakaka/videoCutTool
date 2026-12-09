@@ -90,27 +90,6 @@ describe('RetentionDraft 核心领域深模块不变量验证', () => {
     expect(restored.getSegments()[1].decision).toBe('discard');
   });
 
-  it('toPlan 应生成严格向左吸附关键帧的不可变切片计划', () => {
-    const draft = new RetentionDraft('/test/video.mp4', 10000);
-    draft.addCut(3000);
-    draft.addCut(7000);
-    draft.setDecision('seg_0', 'discard');
-    draft.setDecision('seg_1', 'keep'); // 3000-7000
-    draft.setDecision('seg_2', 'discard');
-
-    // 假设关键帧在 0, 2000, 4000, 6000, 8000
-    const keyframes = [0, 2000, 4000, 6000, 8000];
-    const plan = draft.toPlan(keyframes, { outputPath: '/test/out.mp4' });
-
-    expect(plan.outputs[0].planSegments.length).toBe(1);
-    const planSeg = plan.outputs[0].planSegments[0];
-    // userRange: 3000-7000; 向左吸附前向 I-Frame 应吸附到 2000!
-    expect(planSeg.userRange.startMs).toBe(3000);
-    expect(planSeg.safeRange.startMs).toBe(2000);
-    expect(planSeg.sourceKeyframeMs).toBe(2000);
-    expect(planSeg.safeRange.endMs).toBe(7000);
-  });
-
   it('moveCut 应允许在合法安全边界内移动切点并保持原有保留决策', () => {
     const draft = new RetentionDraft('/test/video.mp4', 10000);
     draft.addCut(3000); // cutIndex 0: 3000

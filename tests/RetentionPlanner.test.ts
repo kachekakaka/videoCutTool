@@ -16,6 +16,7 @@ describe('RetentionPlanner 关键帧保全数学不变量', () => {
     expect(seg.safeRange.startMs).toBeLessThanOrEqual(seg.userRange.startMs);
     expect(seg.safeRange.endMs).toBeGreaterThanOrEqual(seg.userRange.endMs);
     expect(seg.safeRange.startMs).toBe(2000); // 向左吸附到最近关键帧 2000ms
+    expect(seg.sourceKeyframeMs).toBe(2000);
     expect(seg.safeRange.endMs).toBe(6500);
   });
 

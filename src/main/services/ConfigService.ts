@@ -40,37 +40,25 @@ export class ConfigService {
    * 探测指定基准目录（通常为可执行文件同级目录）是否已绑定有效数据目录
    */
   public static resolveDataDirectory(baseDir: string): { dataDir: string | null; isPointer: boolean } {
-    // 优先探测标准规范的 workspace.json，其次向下兼容旧版 config.json
-    const workspaceConfig = path.join(baseDir, 'workspace.json');
-    const legacyConfig = path.join(baseDir, 'config.json');
-    const localConfig = fs.existsSync(workspaceConfig)
-      ? workspaceConfig
-      : fs.existsSync(legacyConfig)
-      ? legacyConfig
-      : null;
-
-    if (!localConfig) {
-      return { dataDir: null, isPointer: false };
-    }
-
-    try {
-      const raw = fs.readFileSync(localConfig, 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (parsed && parsed.dataDirectory) {
-        const targetDir = path.resolve(parsed.dataDirectory);
-        if (fs.existsSync(targetDir)) {
-          const isPointer = path.resolve(baseDir) !== targetDir;
-          return { dataDir: targetDir, isPointer };
+    const resolvedBase = path.resolve(baseDir);
+    const workspaceConfig = path.join(resolvedBase, 'workspace.json');
+    if (fs.existsSync(workspaceConfig)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(workspaceConfig, 'utf-8'));
+        if (parsed && typeof parsed.dataDirectory === 'string' && parsed.dataDirectory) {
+          const targetDir = path.resolve(parsed.dataDirectory);
+          const isPointer = resolvedBase !== targetDir;
+          return fs.existsSync(targetDir) ? { dataDir: targetDir, isPointer } : { dataDir: null, isPointer: true };
         }
-        // 指针指向的目标目录已被移动或删除
-        return { dataDir: null, isPointer: true };
+      } catch (err) {
+        console.warn(`解析工作区指针失败 (${workspaceConfig}):`, err);
       }
-      // 同级目录自包含完整配置
-      return { dataDir: path.resolve(baseDir), isPointer: false };
-    } catch (err) {
-      console.warn(`解析本地配置文件失败 (${localConfig}):`, err);
-      return { dataDir: null, isPointer: false };
+      return { dataDir: null, isPointer: true };
     }
+    if (fs.existsSync(path.join(resolvedBase, 'config.json'))) {
+      return { dataDir: resolvedBase, isPointer: false };
+    }
+    return { dataDir: null, isPointer: false };
   }
 
   /**

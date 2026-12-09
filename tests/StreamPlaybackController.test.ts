@@ -27,10 +27,13 @@ describe('流式定位与播放的交错', () => {
     const start = async () => { const pending = controller.start(); frame(0); await vi.advanceTimersByTimeAsync(20); await pending; };
     return { controller, video, api, observer, frame, start, snapshot };
   }
-  it('首次索引完成前不创建播放器，完成后仅以完整时长创建一次', async () => {
+  it('首次索引完成前只轮询小进度且不创建播放器，完成后取一次完整索引并以完整时长创建', async () => {
     const f = setup(false);
+    f.api.streamProgress.mockResolvedValueOnce({ complete: false, progress: 20 }).mockResolvedValueOnce({ complete: false, progress: 80 });
     f.api.streamStatus.mockResolvedValue({ ...f.snapshot, complete: true, durationMs: 7200000, progress: 100 });
     const starting = f.controller.start();
+    await vi.advanceTimersByTimeAsync(600);
+    expect(f.api.streamStatus).not.toHaveBeenCalled();
     expect(backend.creations).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(300);
     expect(backend.creations).toHaveLength(1);
@@ -39,40 +42,22 @@ describe('流式定位与播放的交错', () => {
     expect(f.api.streamStatus).toHaveBeenCalledTimes(1);
     f.controller.destroy();
   });
-  it('等待索引时关闭，即使完成结果迟到也不创建播放器', async () => {
+  it.each(['progress', 'status'] as const)('等待 %s 时关闭，即使结果迟到也不再创建播放器', async stage => {
     const f = setup(false);
-    let resolve!: (snapshot: StreamPlaybackSnapshot) => void;
-    f.api.streamStatus.mockImplementationOnce(() => new Promise(r => { resolve = r; }));
+    let resolveProgress!: (value: { complete: boolean; progress: number }) => void;
+    let resolveStatus!: (snapshot: StreamPlaybackSnapshot) => void;
+    if (stage === 'progress') f.api.streamProgress.mockImplementationOnce(() => new Promise(r => { resolveProgress = r; }));
+    else f.api.streamStatus.mockImplementationOnce(() => new Promise(r => { resolveStatus = r; }));
     const starting = f.controller.start(); await vi.advanceTimersByTimeAsync(300);
     f.controller.destroy();
-    resolve({ ...f.snapshot, complete: true, durationMs: 7200000, progress: 100 });
+    if (stage === 'progress') resolveProgress({ complete: true, progress: 100 });
+    else resolveStatus({ ...f.snapshot, complete: true, durationMs: 7200000, progress: 100 });
     await starting;
+    if (stage === 'progress') expect(f.api.streamStatus).not.toHaveBeenCalled();
     expect(backend.creations).toHaveLength(0);
     expect(f.video.requestVideoFrameCallback).not.toHaveBeenCalled();
     expect(f.api.closeStream).not.toHaveBeenCalled();
     expect(f.observer.status).toHaveBeenCalledTimes(1);
-  });
-  it('准备期间只轮询小进度，完成时才获取一次完整索引', async () => {
-    const f = setup(false);
-    f.api.streamProgress.mockResolvedValueOnce({ complete: false, progress: 20 }).mockResolvedValueOnce({ complete: false, progress: 80 });
-    f.api.streamStatus.mockResolvedValue({ ...f.snapshot, complete: true, durationMs: 7200000 });
-    const starting = f.controller.start();
-    await vi.advanceTimersByTimeAsync(600);
-    expect(f.api.streamStatus).not.toHaveBeenCalled();
-    expect(backend.creations).toHaveLength(0);
-    await vi.advanceTimersByTimeAsync(300);
-    f.frame(0); await vi.advanceTimersByTimeAsync(20); await starting;
-    expect(f.api.streamStatus).toHaveBeenCalledTimes(1);
-    f.controller.destroy();
-  });
-  it('取消后迟到的进度完成通知不再请求完整索引', async () => {
-    const f = setup(false);
-    let resolve!: (value: { complete: boolean; progress: number }) => void;
-    f.api.streamProgress.mockImplementationOnce(() => new Promise(r => { resolve = r; }));
-    const starting = f.controller.start(); await vi.advanceTimersByTimeAsync(300);
-    f.controller.destroy(); resolve({ complete: true, progress: 100 }); await starting;
-    expect(f.api.streamStatus).not.toHaveBeenCalled();
-    expect(backend.creations).toHaveLength(0);
   });
   it('准备进度报错时停止等待且不创建播放器', async () => {
     const f = setup(false);

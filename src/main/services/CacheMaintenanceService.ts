@@ -4,7 +4,7 @@ import { randomUUID } from 'crypto';
 import { AsyncLocalStorage } from 'async_hooks';
 import { ChildProcess } from 'child_process';
 
-export type CacheKind = 'playback' | 'picture' | 'index' | 'task';
+export type CacheKind = 'playback' | 'picture' | 'task';
 type Stamp = { ino: number; dev: number; size: number; mtimeMs: number };
 type Entry = { id: string; name: string; kind: CacheKind; state: 'building' | 'ready' | 'abandoned'; used: number; released: number; files: Record<string, Stamp | null>; children: number[]; spawning?: number; retry?: number; failures?: number };
 interface SpawnRegistration { started: (child: ChildProcess) => Promise<void>; cancel: () => Promise<void> }
@@ -14,7 +14,6 @@ const hour = 3600000;
 export const CACHE_POLICIES: Record<Exclude<CacheKind, 'task'>, CachePolicy> = {
   playback: { bytes: 8 * 1024 ** 3, count: 3, ttl: 24 * hour, grace: hour / 6 },
   picture: { bytes: 512 * 1024 ** 2, count: 128, ttl: 24 * hour, grace: hour / 6 },
-  index: { bytes: 256 * 1024 ** 2, count: 512, ttl: 7 * 24 * hour, grace: 0 },
 };
 const context = new AsyncLocalStorage<{ maintenance: CacheMaintenanceService; directory: string }>();
 const instances = new Set<CacheMaintenanceService>();
@@ -119,7 +118,7 @@ export class CacheMaintenanceService {
       try {
         const file = path.join(absolute, name); await this.safePath(file);
         const entry = JSON.parse(await fs.promises.readFile(file, 'utf8')) as Entry;
-        if (name !== `.vct-entry-${entry.id}.json` || !/^asset_[a-f0-9-]{36}(\.(mp4|png|json))?$/.test(entry.name) || !['playback', 'picture', 'index', 'task'].includes(entry.kind) || !['building', 'ready', 'abandoned'].includes(entry.state) || !Number.isFinite(entry.used) || !Number.isFinite(entry.released) || !entry.files || !Array.isArray(entry.children)) throw new Error('资产登记不合法');
+        if (name !== `.vct-entry-${entry.id}.json` || !/^asset_[a-f0-9-]{36}(\.(mp4|png))?$/.test(entry.name) || !['playback', 'picture', 'task'].includes(entry.kind) || !['building', 'ready', 'abandoned'].includes(entry.state) || !Number.isFinite(entry.used) || !Number.isFinite(entry.released) || !entry.files || !Array.isArray(entry.children)) throw new Error('资产登记不合法');
         if (typeof entry.files !== 'object' || Array.isArray(entry.files) || entry.children.some(pid => !Number.isSafeInteger(pid) || pid <= 0)) throw new Error('资产文件或进程登记不合法');
         if (entry.spawning !== undefined && (!Number.isSafeInteger(entry.spawning) || entry.spawning < 0)) throw new Error('待启动进程登记不合法');
         if (entry.kind === 'task') {
@@ -189,7 +188,7 @@ export class CacheMaintenanceService {
       try {
         const pointer = path.join(this.registryDirectory, name); await this.safePath(pointer);
         const item = JSON.parse(await fs.promises.readFile(pointer, 'utf8'));
-        if (item.version !== 1 || name !== `${item.id}.json` || !path.isAbsolute(item.directory) || path.basename(item.directory) !== 'managed' || !['playback_cache', 'preview_cache', 'cache', 'slices', 'stream_indexes', 'index-staging'].includes(path.basename(path.dirname(item.directory)))) throw new Error('历史根登记不合法');
+        if (item.version !== 1 || name !== `${item.id}.json` || !path.isAbsolute(item.directory) || path.basename(item.directory) !== 'managed' || !['playback_cache', 'preview_cache', 'cache', 'slices', 'index-staging'].includes(path.basename(path.dirname(item.directory)))) throw new Error('历史根登记不合法');
         await this.serial(async () => { if (!this.roots.has(key(item.directory))) { const root = await this.claim(item.directory, item.id, item.transient === true); if (root.owned) this.roots.set(key(item.directory), root); } });
       } catch (e) { this.report(name, e); }
     }
@@ -208,7 +207,7 @@ export class CacheMaintenanceService {
     });
   }
   async create(directory: string, kind: CacheKind, extension: string, cacheId?: string) {
-    if (!(kind === 'task' ? extension === '' : /^\.(mp4|png|json)$/.test(extension))) throw new Error('缓存扩展名不合法');
+    if (!(kind === 'task' ? extension === '' : /^\.(mp4|png)$/.test(extension))) throw new Error('缓存扩展名不合法');
     return this.serial(async () => {
       const root = this.root(directory), id = randomUUID(), name = `asset_${id}${extension}`;
       const entry: Entry & { cacheId?: string } = { id, name, kind, state: 'building', used: this.now(), released: this.now(), files: {}, children: [], cacheId };
@@ -361,7 +360,6 @@ export class CacheMaintenanceService {
           return;
         }
         if (entry.state === 'ready' && entry.kind !== 'task') {
-          if (entry.kind === 'index') { statistics.protected++; return; }
           if (this.options.busy?.()) { statistics.delayed++; return; }
           const policy = this.options.policies?.[entry.kind] ?? CACHE_POLICIES[entry.kind], total = totals.get(entry.kind)!;
           if (now - entry.released < policy.grace || (now - entry.used < policy.ttl && total.bytes <= policy.bytes && total.count <= policy.count)) { statistics.delayed++; return; }

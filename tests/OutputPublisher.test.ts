@@ -2,12 +2,12 @@ import fs from 'fs';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { publishOutput, removePublished } from '../src/main/services/OutputPublisher';
+import { caseDirectory } from './caseDirectory';
 
 afterEach(() => vi.restoreAllMocks());
 async function setup() {
   const base = path.resolve('../videoCutTool_tmp/20261117-same-volume/unit');
-  await fs.promises.mkdir(base, { recursive: true });
-  const directory = await fs.promises.mkdtemp(path.join(base, 'publish-'));
+  const directory = await caseDirectory(base, 'publish-');
   const source = path.join(directory, 'source.bin'), output = path.join(directory, 'output.bin');
   await fs.promises.writeFile(source, '完整内容');
   return { source, output };

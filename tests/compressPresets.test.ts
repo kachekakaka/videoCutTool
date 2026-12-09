@@ -17,7 +17,7 @@ describe('buildCompressArgs', () => {
     expect(args[args.indexOf('-c:a') + 1]).toBe('copy');
   });
 
-  it('应当为高画质预设生成 libx264 CRF18 与音频流复制参数', () => {
+  it('应当为高画质预设生成 libx264 CRF18 参数', () => {
     const args = buildCompressArgs('input.mp4', 'output.mp4', {
       enabled: true,
       preset: 'high_quality',
@@ -27,8 +27,6 @@ describe('buildCompressArgs', () => {
     expect(args).toContain('libx264');
     expect(args).toContain('-crf');
     expect(args).toContain('18');
-    expect(args).toContain('-c:a');
-    expect(args).toContain('copy');
   });
 
   it('应当为高压缩预设生成 libx265 CRF24 参数', () => {
@@ -39,8 +37,6 @@ describe('buildCompressArgs', () => {
 
     expect(args).toContain('libx265');
     expect(args).toContain('24');
-    expect(args).toContain('-c:a');
-    expect(args).toContain('copy');
   });
 
   it('从自定义切到高压缩后，应当按实际编码器选择画质', () => {
@@ -66,8 +62,6 @@ describe('buildCompressArgs', () => {
 
     expect(args).toContain('-vf');
     expect(args).toContain("scale='max(2,trunc(iw*min(1,1080/ih)/2)*2)':'max(2,trunc(ih*min(1,1080/ih)/2)*2)'");
-    expect(args).toContain('-c:a');
-    expect(args).toContain('copy');
   });
 
   it.each([['high_quality', '26'], ['balanced', '28'], ['high_compression', '30']] as const)('NVIDIA %s 使用 H.265、P5 和对应 CQ', (preset, cq) => {

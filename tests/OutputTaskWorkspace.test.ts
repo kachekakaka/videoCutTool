@@ -3,13 +3,13 @@ import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CacheMaintenanceService } from '../src/main/services/CacheMaintenanceService';
 import { createOutputWorkspace } from '../src/main/services/OutputTaskWorkspace';
+import { caseDirectory } from './caseDirectory';
 
 const managers: CacheMaintenanceService[] = [];
 afterEach(async () => { vi.restoreAllMocks(); for (const manager of managers.splice(0)) await manager.close(); });
 async function setup() {
   const base = path.resolve('../videoCutTool_tmp/20261117-same-volume/unit');
-  await fs.promises.mkdir(base, { recursive: true });
-  const directory = await fs.promises.mkdtemp(path.join(base, 'workspace-'));
+  const directory = await caseDirectory(base, 'workspace-');
   const destination = path.join(directory, 'output'), registry = path.join(directory, 'registry');
   const make = () => { const manager = new CacheMaintenanceService(registry); managers.push(manager); return manager; };
   return { directory, destination, registry, make, root: path.join(destination, 'videoCutTool_tmp/slices/managed') };

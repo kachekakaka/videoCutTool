@@ -5,6 +5,7 @@ import { StreamPlaybackSessionService } from '../src/main/services/StreamPlaybac
 import { StreamPlaybackIndexService } from '../src/main/services/StreamPlaybackIndexService';
 import type { StreamPreparationSnapshot } from '../src/shared/streamPlayback';
 import type { MediaMetadata } from '../src/shared/types';
+import { caseDirectory } from './caseDirectory';
 
 describe('流式播放会话边界', () => {
   const create = (identify = async () => 'flv') => {
@@ -67,8 +68,7 @@ describe('流式播放会话边界', () => {
   });
   it('窗口隔离、有限范围读取、越界拒绝及关闭后引用释放', async () => {
     const base = path.resolve('../videoCutTool_tmp/stream-integration-20261024/unit');
-    await fs.promises.mkdir(base, { recursive: true });
-    const directory = await fs.promises.mkdtemp(path.join(base, 'range-'));
+    const directory = await caseDirectory(base, 'range-');
     const file = path.join(directory, 'source.bin'); await fs.promises.writeFile(file, '0123456789');
     const { service, release } = create();
     try {

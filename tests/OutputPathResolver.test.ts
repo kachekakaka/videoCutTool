@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveOutputBatch, resolveOutputDirectory } from '../src/main/services/OutputPathResolver';
 import { ConfigService } from '../src/main/services/ConfigService';
 import { RetentionDraft } from '../src/shared/RetentionDraft';
+import { caseDirectory } from './caseDirectory';
 
 afterEach(() => vi.useRealTimers());
 
@@ -24,8 +25,7 @@ describe('裁剪产物共用 cut 目录', () => {
 
   it('共用目录的分段重名会整组避让，旧目录、旧文件和原片保持原位', async () => {
     const base = path.resolve('../videoCutTool_tmp/output-directory-20261026');
-    await fs.promises.mkdir(base, { recursive: true });
-    const root = await fs.promises.mkdtemp(path.join(base, 'collision-'));
+    const root = await caseDirectory(base, 'collision-');
     const source = path.join(root, '原片.mp4'), oldDirectory = path.join(root, 'cut_方案');
     const directory = resolveOutputDirectory(source);
     await fs.promises.mkdir(directory); await fs.promises.mkdir(oldDirectory);
@@ -52,8 +52,7 @@ describe('裁剪产物共用 cut 目录', () => {
   it.each(['keyframe', 'frame'] as const)('回载 %s 方案后预显检查所有分段，份数变化重新避让', async precision => {
     vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date(2026, 9, 26, 0, 10));
     const base = path.resolve('../videoCutTool_tmp/output-directory-20261026');
-    await fs.promises.mkdir(base, { recursive: true });
-    const root = await fs.promises.mkdtemp(path.join(base, 'preview-'));
+    const root = await caseDirectory(base, 'preview-');
     const source = path.join(root, '原片.mp4'), directory = resolveOutputDirectory(source);
     await fs.promises.mkdir(directory);
     const config = new ConfigService(path.join(root, 'data'));

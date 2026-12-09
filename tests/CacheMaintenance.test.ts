@@ -11,7 +11,7 @@ let clock: number, directory: string, root: string, manager: CacheMaintenanceSer
 const managers: CacheMaintenanceService[] = [];
 const policy: CachePolicy = { bytes: 8, count: 2, ttl: 1000, grace: 100 };
 function make(registry = path.join(directory, 'registry')) {
-  const item = new CacheMaintenanceService(registry, { now: () => clock, policies: { playback: policy, picture: policy, index: policy } });
+  const item = new CacheMaintenanceService(registry, { now: () => clock, policies: { playback: policy, picture: policy } });
   managers.push(item); return item;
 }
 async function cache(bytes: number, cacheId = String(Math.random())) {
@@ -93,15 +93,6 @@ describe('缓存回收的使用保护与所有权边界', () => {
   it('正常重启后能发现登记资产，未知旧缓存不自动认领', async () => {
     const file=await cache(200);manager.release(file);await manager.sweep();await fs.promises.writeFile(path.join(root,'cache_old.mp4'),'未知');await manager.close();
     clock+=2000;manager=make();await manager.discover();await manager.sweep();expect(fs.existsSync(file)).toBe(false);expect(fs.existsSync(path.join(root,'cache_old.mp4'))).toBe(true);
-  });
-  it('缓存回收保留登记为索引的资产和验收附件', async () => {
-    const indexes=path.join(directory,'stream_indexes','managed');await manager.registerRoot(indexes);
-    const file=await manager.create(indexes,'index','.json','stream-test');await fs.promises.writeFile(file,'索引');await manager.ready(file);
-    const attachment=path.join(indexes,'evidence','capture.json');await fs.promises.mkdir(path.dirname(attachment));await fs.promises.writeFile(attachment,'验收附件');
-    manager.release(file);await manager.sweep();await manager.close();clock+=2000;
-    manager=make();await manager.discover();await manager.sweep();
-    expect(fs.existsSync(file)).toBe(true);expect(await fs.promises.readFile(attachment,'utf8')).toBe('验收附件');
-    expect(manager.issues).toEqual([]);
   });
   it('登记损坏或路径逃逸不删除任何外部数据', async () => {
     const file=await cache(200);manager.release(file);await manager.sweep();const entry=(await fs.promises.readdir(root)).find(name=>name.startsWith('.vct-entry-'))!;
