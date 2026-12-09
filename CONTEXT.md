@@ -1,6 +1,6 @@
 # 领域术语
 
-本文只定义业务概念及其边界。处理规则、模块职责与数据归属见[架构](docs/架构.md)，字段、枚举和默认值见 [types.ts](src/shared/types.ts)。下列英文名称是代码与文档使用的统一术语；“避免”列出的别名不用于指代同一概念。
+本文只定义业务概念及其边界。产品行为与交互规则见[功能规格](docs/功能规格.md)，模块职责与数据归属见[架构](docs/架构.md)，字段、枚举和默认值见 [types.ts](src/shared/types.ts)。下列英文名称是代码与文档使用的统一术语；“避免”列出的别名不用于指代同一概念。
 
 ## Core Editing Concepts
 
@@ -32,25 +32,25 @@
 避免：Plan name、job label、tag name。
 
 ### Safe Range
-关键帧模式下为保全所选内容生成的规划区间：起点取不晚于所选起点的关键帧，规划终点保持所选终点，不向后吸附。规划范围不保证等同于实际成片边界，产物余量见[导出模式](docs/架构.md#导出模式)。
+关键帧模式下为保全所选内容生成的规划区间：起点取不晚于所选起点的关键帧，规划终点保持所选终点，不向后吸附。规划范围不保证等同于实际成片边界，产物余量见[导出模式](docs/功能规格.md#导出模式)。
 避免：Keyframe range、expanded slice、snapped boundary。
 
 ### Export Precision
-裁剪方案的边界策略：`keyframe` 使用 Safe Range；`frame` 对应“精确导出”，包含起点显示帧、不包含终点显示帧。精度与输出文件分组独立；编码行为和适用限制见[导出模式](docs/架构.md#导出模式)。
+裁剪方案的边界策略：`keyframe` 使用 Safe Range；`frame` 对应“精确导出”，包含起点显示帧、不包含终点显示帧。精度与输出文件分组独立；编码行为和适用限制见[导出模式](docs/功能规格.md#导出模式)。
 
 ### Scrub Thumbnail Preview
 拖动切点时显示目标时刻的独立缩略预览，不驱动主播放器定位。
 避免：Video hover tooltip、slice popup、mini player。
 
 ### Playback Volume
-工作台预览播放时的声音大小，不改变原素材或导出音轨。音量数值跨应用启动保留，与静音状态独立；每次启动默认静音，同次运行换片或切页沿用当前声音状态。
+工作台预览播放时的声音大小，与静音状态独立，不改变原素材或导出音轨。默认静音与跨启动保存规则见[界面与范围边界](docs/功能规格.md#界面与范围边界)。
 
 ### Spatial Crop
 以矩形选择保留画面区域，裁掉区域外画面并改变输出尺寸；比例锁定约束该矩形缩放时的宽高比。
 避免：Video crop、region cut、picture cut、frame slice。
 
 ### Region Mask
-用黑块、模糊或马赛克遮挡指定矩形区域，保持原画布尺寸。
+用纯黑遮罩或马赛克模糊遮挡指定矩形区域，保持原画布尺寸。
 避免：Blackout box、sticker、cover box、censor box。
 
 ### Watermark Delogo
@@ -58,12 +58,12 @@
 避免：Watermark erase、AI inpaint、logo remover、de-watermark。
 
 ### Spatial Scope
-画面配置的作用范围：没有单段覆盖的片段使用全局配置；单段首次编辑时，以当时的全局配置为基础建立整份独立覆盖，包含裁剪框与全部遮罩。后续全局修改不再传入该段，切点变化后的配置继承由 [RetentionDraft](src/shared/RetentionDraft.ts)维护。
+画面配置的作用范围，分为全局配置与单段独立覆盖。单段覆盖的建立、隔离与继承规则见[界面与范围边界](docs/功能规格.md#界面与范围边界)。
 
 ## Management & Execution Concepts
 
 ### Media Cutting Engine
-串行执行已保存方案的后台模块，协调媒体处理、产物发布与执行状态。暂停作用于队列派发，停止作用于任务执行。操作效果见[暂停、停止与恢复](docs/架构.md#暂停停止与恢复)。
+串行执行已保存方案的后台模块，协调媒体处理、产物发布与执行状态。暂停作用于队列派发，停止作用于任务执行；操作效果见[暂停、停止与恢复](docs/功能规格.md#暂停停止与恢复)。
 避免：Export queue、worker thread、task runner、ffmpeg wrapper。
 
 ### Plan Manager
@@ -75,7 +75,7 @@
 避免：Task、job record、cut file。
 
 ### Media Index
-与具体源文件版本绑定的定位与时间轴信息，不包含视音频内容，也不替代原片。同一视频的多个方案共享索引；完整索引持久保留，解除方案引用或闲置不会自动删除。源文件变化或索引失效后不能继续据此定位，失效不等于删除。
+与具体源文件版本绑定的定位与时间轴信息，不包含视音频内容，也不替代原片。同一视频的多个方案共享索引；源文件变化或索引失效后不能继续据此定位，失效不等于删除。持久保留边界见[数据与产物归属](docs/架构.md#数据与产物归属)。
 避免：视频副本、整片播放缓存。
 
 ### Data Directory
@@ -90,23 +90,23 @@ Data Directory 中的运行配置，管理工具、执行与通知等设置；�
 启动时没有有效数据目录绑定而出现的初始化流程，引导用户选择或建立 Data Directory。
 
 ### Standalone Portable Executable
-无需安装的便携目录发行方式。启动器与运行目录需要一起解压使用，个人数据目录在桌面首次启动时选择。交付内容与绑定方式见[首次运行](README.md#首次运行)。
+无需安装的便携目录发行方式，启动器与运行目录同包交付，个人数据目录与程序目录解耦。运行与绑定步骤见[首次运行](README.md#首次运行)。
 避免：Green package、installer package、single-file SFX。
 
 ### Execution Status
-方案持久保存的执行阶段。`ready` 表示待执行，`queued` 表示已接受并等待，`processing` 表示后台处理中，`completed` 记录已发布的成品或整片压缩的跳过原因，`failed` 记录执行失败、清理失败或上次执行中断。手动停止后的状态与保存重试见[暂停、停止与恢复](docs/架构.md#暂停停止与恢复)。
+方案持久保存的执行阶段：`ready` 表示待执行，`queued` 表示已接受并等待，`processing` 表示后台处理中，`completed` 记录已完成或跳过结果，`failed` 记录执行失败、清理失败或上次执行中断。手动停止后的状态与保存重试见[暂停、停止与恢复](docs/功能规格.md#暂停停止与恢复)。
 避免：Run state、task progress、finish flag。
 
 ### Execution Progress
-单次执行的当前处理阶段与整项完成比例，属于临时运行信息。方案中心对已发布并保存的成品显示“已完成 · 100%”，整片压缩跳过时显示“已跳过”和原因。
+单次执行的当前处理阶段与整项完成比例，属于临时运行信息，不持久化；方案中心展示文案见[界面与范围边界](docs/功能规格.md#界面与范围边界)。
 避免：Preview progress、segment progress、elapsed-time ratio。
 
 ### Compression Preset
-智能降码和整片压缩可选用的一组编码参数。预设定义见 [compressPresets](src/shared/compressPresets.ts)。需要按原片百分比估算体积时，查[目标体积与跳过发布](docs/架构.md#目标体积与跳过发布)。
+智能降码和整片压缩可选用的一组编码参数。预设定义见 [compressPresets](src/shared/compressPresets.ts)，目标百分比与跳过规则见[目标体积与跳过发布](docs/功能规格.md#目标体积与跳过发布)。
 避免：Transcode profile、export preset、quality mode。
 
 ### Batch Compression
-对多份源视频应用同一套初始压缩参数，为每份视频分别创建独立的 Plan Record，创建后各记录独立编辑和执行。批量描述创建方式，不表示合并视频或建立多源方案；可编辑范围见[界面与范围边界](docs/架构.md#界面与范围边界)。
+对多份源视频应用同一套初始压缩参数，为每份视频分别创建独立的 Plan Record，创建后各记录独立编辑和执行。批量描述创建方式，不表示合并视频或建立多源方案；可编辑范围见[界面与范围边界](docs/功能规格.md#界面与范围边界)。
 避免：批量剪辑、合并压缩、多文件方案。
 
 ### Visual Compression Preview
