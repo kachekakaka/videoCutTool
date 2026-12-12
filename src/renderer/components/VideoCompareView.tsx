@@ -32,7 +32,6 @@ export interface VideoCompareViewProps {
   onSwitchToPlayer: () => void;
   viewMode?: 'split' | 'side-by-side';
   onViewModeChange?: (mode: 'split' | 'side-by-side') => void;
-  aspectRatioMode?: 'auto' | '16:9' | '1:1' | 'contain';
   onAddSample?: (timestampMs: number) => Promise<boolean>;
   onDeleteSample?: (sampleIndex: number) => void;
   onResetDefaultSamples?: () => void;
@@ -54,7 +53,6 @@ export const VideoCompareView: React.FC<VideoCompareViewProps> = ({
   onSwitchToPlayer,
   viewMode: controlledViewMode,
   onViewModeChange,
-  aspectRatioMode = 'contain',
   onAddSample,
   onDeleteSample,
   onResetDefaultSamples,
@@ -64,13 +62,6 @@ export const VideoCompareView: React.FC<VideoCompareViewProps> = ({
   isAddingSample = false,
   shortcutsEnabled = true,
 }) => {
-  const aspectClass =
-    aspectRatioMode === '16:9'
-      ? 'aspect-video object-contain'
-      : aspectRatioMode === '1:1'
-      ? 'aspect-square object-contain'
-      : 'object-contain';
-
   // 添加对比场景弹层与输入状态
   const [showAddPopover, setShowAddPopover] = useState(false);
   const [addTimeInput, setAddTimeInput] = useState('');
@@ -420,7 +411,7 @@ export const VideoCompareView: React.FC<VideoCompareViewProps> = ({
                 <img
                   src={currentSample.originalUrl || currentSample.originalBase64}
                   alt="原画"
-                  className={`max-w-full max-h-full ${aspectClass} pointer-events-none`}
+                  className="max-w-full max-h-full object-contain pointer-events-none"
                 />
               </div>
 
@@ -441,7 +432,7 @@ export const VideoCompareView: React.FC<VideoCompareViewProps> = ({
                   <img
                     src={currentSample.compressedUrl || currentSample.compressedBase64}
                     alt="降码"
-                    className={`max-w-full max-h-full ${aspectClass}`}
+                    className="max-w-full max-h-full object-contain"
                   />
                 </div>
               </div>

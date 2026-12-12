@@ -4,7 +4,7 @@ import { COMPRESS_PRESETS, formatCompressQuality } from '../../shared/compressPr
 import { CompressionSettings } from './CompressionSettings';
 import { VideoCompareView, PreviewSample } from './VideoCompareView';
 import { VideoPlayer, VideoPlayerRef, formatTimecode } from './VideoPlayer';
-import { Timeline } from './Timeline';
+import { Timeline, TimelineRef } from './Timeline';
 import { SegmentCardsGrid } from './SegmentCardsGrid';
 import { WorkbenchModeBar, WorkbenchMode, SpatialSubMode, CropRatioType, MaskType, SpatialScope } from './WorkbenchModeBar';
 import { SpatialOverlay } from './SpatialOverlay';
@@ -32,6 +32,8 @@ import {
   Eye,
   Keyboard,
   Info,
+  SlidersHorizontal,
+  X,
 } from 'lucide-react';
 
 export type CutterLoadRequest = Readonly<{
@@ -52,6 +54,45 @@ interface CutterPageProps {
 }
 
 type PreparedStream = { release: () => void };
+
+interface WorkbenchNotice {
+  type: 'success' | 'error' | 'warning' | 'info';
+  message: string;
+  persistent?: boolean;
+  undo?: { draft: RetentionDraft; version: number };
+}
+
+const noticeStyles = {
+  success: 'bg-[#12261e] border-emerald-500/40 text-emerald-200',
+  warning: 'bg-[#291f0c] border-amber-500/40 text-amber-200',
+  error: 'bg-[#281316] border-rose-500/40 text-rose-200',
+  info: 'bg-[#152235] border-sky-500/40 text-sky-200',
+};
+
+function NoticeBar({ notice, dismiss, undo }: {
+  notice: WorkbenchNotice;
+  dismiss: (notice: WorkbenchNotice) => void;
+  undo?: () => void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const paused = hovered && (notice.type === 'success' || notice.type === 'info');
+  useEffect(() => {
+    if (notice.persistent || notice.type === 'error' || paused) return;
+    const timer = setTimeout(() => dismiss(notice), notice.type === 'warning' ? 4000 : 3500);
+    return () => clearTimeout(timer);
+  }, [notice, paused, dismiss]);
+  const Icon = notice.type === 'info' ? Info : notice.type === 'success' ? CheckCircle2 : AlertCircle;
+  return (
+    <div role={notice.type === 'error' ? 'alert' : 'status'}
+      onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}
+      className={`flex items-center gap-2.5 rounded-xl border px-3 py-2.5 text-xs shadow-xl ${noticeStyles[notice.type]}`}>
+      <Icon className="shrink-0" size={16} />
+      <span className="min-w-0 flex-1 break-words whitespace-pre-wrap">{notice.message}</span>
+      {undo && <button onClick={undo} className="flex shrink-0 items-center gap-1 rounded bg-white/10 px-2 py-1 hover:bg-white/20"><Undo2 size={13} />撤销</button>}
+      {!notice.persistent && <button onClick={() => dismiss(notice)} aria-label="关闭提示" className="p-1 rounded hover:bg-white/10"><X size={14} /></button>}
+    </div>
+  );
+}
 
 const getCompareCacheKey = (videoPath: string, config: CompressConfig, timestamps: number[]) =>
   JSON.stringify([videoPath, config, timestamps]);
@@ -155,9 +196,9 @@ export const CutterPage: React.FC<CutterPageProps> = ({
   // 核心领域深模块草稿
   const [draft, setDraft] = useState<RetentionDraft | null>(null);
   const [draftVersion, setDraftVersion] = useState(0);
+  const versionRef = useRef(0);
   const [selectingOutputs, setSelectingOutputs] = useState(false);
   const [selectedOutputSegments, setSelectedOutputSegments] = useState<string[]>([]);
-  useEffect(() => { setSelectedOutputSegments([]); setSelectingOutputs(false); }, [draft, draftVersion]);
 
   // 历史快照栈支持撤销/重做 (Undo / Redo)
   const [history, setHistory] = useState<DraftSnapshot[]>([]);
@@ -169,17 +210,22 @@ export const CutterPage: React.FC<CutterPageProps> = ({
   // 微调步长选择 (ms，默认为 100ms 即 0.1s)
   const [nudgeStepMs, setNudgeStepMs] = useState(100);
 
-  // 播放状态与画面比例
+  // 仅改变布局，不切换播放会话。
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
-  const [aspectRatioMode, setAspectRatioMode] = useState<'auto' | '16:9' | '1:1'>('auto');
+  const [isExpandedView, setExpandedView] = useState(false);
+  const timelineRef = useRef<TimelineRef>(null);
 
   // 安全产物预定路径 (防重名递增预显)
   const [safeOutputPath, setSafeOutputPath] = useState<string>('');
 
   // 执行与提示状态
   const [executing, setExecuting] = useState(false);
-  const [notice, setNotice] = useState<{ type: 'success' | 'error' | 'warning'; message: string } | null>(null);
+  const [notice, setNotice] = useState<WorkbenchNotice | null>(null);
+  const dismissNotice = useCallback((item: WorkbenchNotice) => {
+    setNotice(current => current === item ? null : current);
+  }, []);
+  const [saveError, setSaveError] = useState('');
   const playbackAudio = usePlaybackVolume(message => setNotice({ type: 'error', message }));
 
   // 当前绑定方案状态与保存模态框
@@ -207,7 +253,10 @@ export const CutterPage: React.FC<CutterPageProps> = ({
   const boundPlanBusy = plans.some(plan => plan.id === currentPlanId && (plan.status === 'queued' || plan.status === 'processing'));
 
   // 降码设置面板与就地画质对比视窗状态
-  const [showCompressSettings, setShowCompressSettings] = useState(false);
+  const [panel, setPanel] = useState<'compress' | 'export' | null>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const exportButtonRef = useRef<HTMLButtonElement>(null);
+  const compressButtonRef = useRef<HTMLButtonElement>(null);
   const [mainViewportMode, setMainViewportMode] = useState<'player' | 'compare'>('player');
 
   // 工作台模式由 App 统一管理，顶栏和工具栏共用同一状态。
@@ -262,6 +311,24 @@ export const CutterPage: React.FC<CutterPageProps> = ({
   // 降码模式状态与当前配置派生
   const isCompressMode = Boolean(draft?.compress?.enabled);
   const isPreciseMode = draft?.exportPrecision === 'frame';
+  useLayoutEffect(() => {
+    if (!selectionReady || workbenchMode !== 'temporal' || mainViewportMode !== 'player') setExpandedView(false);
+  }, [selectionReady, workbenchMode, mainViewportMode]);
+
+  useLayoutEffect(() => {
+    if (!panel) return;
+    if (!isActive || !selectionReady || isExpandedView || (panel === 'compress' && !isCompressMode)) {
+      setPanel(null);
+      return;
+    }
+    const closeOutside = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (panelRef.current?.contains(target) || exportButtonRef.current?.contains(target) || compressButtonRef.current?.contains(target)) return;
+      setPanel(null);
+    };
+    document.addEventListener('pointerdown', closeOutside, true);
+    return () => document.removeEventListener('pointerdown', closeOutside, true);
+  }, [panel, isActive, isExpandedView, selectionReady, isCompressMode]);
   const boundaryLeadMs = useMemo(() => {
     if (!draft || !metadata || isPreciseMode) return 0;
     return draft.getSegments().filter(segment => segment.decision === 'keep').reduce((max, segment) => {
@@ -442,23 +509,37 @@ export const CutterPage: React.FC<CutterPageProps> = ({
     // 只释放已完成的准备；播放器尚未启用时，正在分析的会话仍由加载流程持有。
     if (!mainPlayerActive) preparedStream?.release();
   }, [mainPlayerActive, preparedStream]);
-  const shortcutsEnabled = isActive && selectionReady && !repairConfirmation && !isLoading && !showSaveModal && !showNoCutWarningModal && !confirmOutputModeSwitch && !showCompressSettings && workbenchMode === 'temporal';
+  const shortcutsEnabled = isActive && selectionReady && !repairConfirmation && !isLoading && !showSaveModal && !showNoCutWarningModal && !confirmOutputModeSwitch && !panel && workbenchMode === 'temporal';
+  const canExpand = shortcutsEnabled && mainViewportMode === 'player';
   useEffect(() => { if (!isActive || mainViewportMode !== 'player') { playerRef.current?.pause(); setAuditionRange(null); } }, [isActive, mainViewportMode]);
 
-  // 提交草稿操作变更至撤销栈
+  // 同一轮 React 更新中也要能识别已经失效的撤销入口。
+  const advanceDraft = useCallback(() => {
+    const version = ++versionRef.current;
+    setDraftVersion(version);
+    setSelectingOutputs(false);
+    setSelectedOutputSegments([]);
+    setNotice(previous => previous?.undo ? null : previous);
+    return version;
+  }, []);
+
   const commitDraftChange = useCallback(
     (mutator: (d: RetentionDraft) => boolean | void) => {
-      if (!draft) return;
+      if (!draft) return null;
       const snap = draft.snapshot();
       const res = mutator(draft);
-      if (res !== false && JSON.stringify(snap) !== JSON.stringify(draft.snapshot())) {
-        setHistory((prev) => [...prev, snap].slice(-100));
-        setFuture([]);
-        setDraftVersion((v) => v + 1);
-      }
+      if (res === false || JSON.stringify(snap) === JSON.stringify(draft.snapshot())) return null;
+      setHistory((prev) => [...prev, snap].slice(-100));
+      setFuture([]);
+      return { draft, version: advanceDraft() };
     },
-    [draft]
+    [draft, advanceDraft]
   );
+
+  const editWithNotice = (mutate: (d: RetentionDraft) => boolean | void, message: string, type: 'success' | 'info' = 'success') => {
+    const undo = commitDraftChange(mutate);
+    if (undo) setNotice({ type, message, undo });
+  };
 
   // 撤销操作 (Undo, Ctrl+Z)
   const handleUndo = useCallback(() => {
@@ -468,8 +549,8 @@ export const CutterPage: React.FC<CutterPageProps> = ({
     setHistory((prev) => prev.slice(0, prev.length - 1));
     setFuture((prev) => [currentSnap, ...prev].slice(0, 100));
     draft.restore(previous);
-    setDraftVersion((v) => v + 1);
-  }, [draft, history]);
+    advanceDraft();
+  }, [draft, history, advanceDraft]);
 
   // 重做操作 (Redo, Ctrl+Y / Ctrl+Shift+Z)
   const handleRedo = useCallback(() => {
@@ -479,37 +560,39 @@ export const CutterPage: React.FC<CutterPageProps> = ({
     setFuture((prev) => prev.slice(1));
     setHistory((prev) => [...prev, currentSnap].slice(-100));
     draft.restore(next);
-    setDraftVersion((v) => v + 1);
-  }, [draft, future]);
+    advanceDraft();
+  }, [draft, future, advanceDraft]);
 
-  // 全局快捷键监听撤销、重做与弹窗 Esc 关闭
+  // 弹窗、浮层、时间气泡和大图一次只关闭一层。原生模态框保留自己的取消流程。
+  useEffect(() => {
+    const closeTopLayer = (event: KeyboardEvent) => {
+      if (!isActive || event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+      if (event.repeat) { event.preventDefault(); event.stopPropagation(); return; }
+      if (repairConfirmation || confirmOutputModeSwitch) return;
+      if (showSaveModal) setShowSaveModal(false);
+      else if (showNoCutWarningModal) setShowNoCutWarningModal(false);
+      else if (panel) {
+        setPanel(null);
+        (panel === 'export' ? exportButtonRef : compressButtonRef).current?.focus();
+      } else if (!timelineRef.current?.closeCutPopover()) {
+        if (!isExpandedView) return;
+        setExpandedView(false);
+      }
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    window.addEventListener('keydown', closeTopLayer, true);
+    return () => window.removeEventListener('keydown', closeTopLayer, true);
+  }, [isActive, repairConfirmation, confirmOutputModeSwitch, showSaveModal, showNoCutWarningModal, panel, isExpandedView]);
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (!isActive || e.defaultPrevented || (e.target as HTMLElement).closest('input, textarea, select, [contenteditable="true"]')) return;
-
-      if (e.key === 'Escape') {
-        if (confirmOutputModeSwitch) {
-          e.preventDefault();
-          setConfirmOutputModeSwitch(null);
-          return;
-        }
-        if (showNoCutWarningModal) {
-          e.preventDefault();
-          setShowNoCutWarningModal(false);
-          return;
-        }
-        if (showSaveModal) {
-          e.preventDefault();
-          setShowSaveModal(false);
-          return;
-        }
-        if (showCompressSettings) {
-          e.preventDefault();
-          setShowCompressSettings(false);
-          return;
-        }
+      if (!shortcutsEnabled || e.defaultPrevented || e.isComposing || (e.target as HTMLElement).closest('input, textarea, select, [contenteditable="true"]')) return;
+      if (canExpand && e.code === 'KeyF' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        setExpandedView(value => !value);
+        return;
       }
-      if (!shortcutsEnabled) return;
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
@@ -525,7 +608,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleUndo, handleRedo, showNoCutWarningModal, confirmOutputModeSwitch, showSaveModal, showCompressSettings, shortcutsEnabled, isActive]);
+  }, [handleUndo, handleRedo, shortcutsEnabled, canExpand]);
 
   // 双保险文件选择唤起逻辑 (Electron 原生对话框 + HTML5 文件选择器兜底)
   const handleChooseFile = async (e?: React.MouseEvent) => {
@@ -611,7 +694,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
             if (progress.error) {
               if (progress.errorCode !== 'TIMELINE_DISCONTINUITY') throw new Error(progress.error);
               setRepairSource(filePath); setMetadata(null); setIsLoading(false);
-              setNotice({ type: 'warning', message: `已发现时间轴异常，正在完成本次只读分析 ${Math.floor(progress.progress)}%，修复将复用结果。` });
+              setNotice({ type: 'warning', persistent: true, message: `已发现时间轴异常，正在完成本次只读分析 ${Math.floor(progress.progress)}%，修复将复用结果。` });
             }
             await new Promise(resolve => setTimeout(resolve, 300));
             if (!isCurrent()) return;
@@ -659,7 +742,8 @@ export const CutterPage: React.FC<CutterPageProps> = ({
         }
         setDraft(newDraft);
         setReadySelectionId(request.generation);
-        setDraftVersion((v) => v + 1);
+        advanceDraft();
+        setNotice(previous => previous?.persistent ? null : previous);
 
         // 播放器取得同一在内存中的索引后才释放准备引用，避免交接期间回读磁盘。
         setIsLoading(false);
@@ -714,6 +798,12 @@ export const CutterPage: React.FC<CutterPageProps> = ({
   useEffect(() => {
     const changed = acceptedGeneration.current !== (loadRequest?.generation ?? null);
     if (changed) {
+      setExpandedView(false);
+      setPanel(null);
+      setShowSaveModal(false);
+      setShowNoCutWarningModal(false);
+      setConfirmOutputModeSwitch(null);
+      setSaveError('');
       acceptedGeneration.current = loadRequest?.generation ?? null;
       pendingSelection.current = loadRequest;
     }
@@ -762,15 +852,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
 
   // 删除特定切点
   const handleDeleteCut = (cutTimeMs: number) => {
-    if (!draft) return;
-    let success = false;
-    commitDraftChange((d) => {
-      success = d.removeCut(cutTimeMs);
-      return success;
-    });
-    if (success) {
-      setNotice({ type: 'warning', message: `已移除位于 ${formatTimecode(cutTimeMs, false)} 的切点标记` });
-    }
+    editWithNotice(d => d.removeCut(cutTimeMs), `已移除 ${formatTimecode(cutTimeMs, false)} 的切点`, 'info');
   };
 
   // 移动切点至新时间戳（长按拖拽 / 就地时间码输入）
@@ -789,14 +871,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
 
   // 合并某分段至上一段（直接调用 RetentionDraft 领域方法，零字符串推导）
   const handleMergeSegment = (segmentId: string) => {
-    if (!draft) return;
-    commitDraftChange((d) => {
-      return d.mergeSegmentWithPrevious(segmentId);
-    });
-    setNotice({
-      type: 'warning',
-      message: '已移除切点；保留内容优先，不同文件的片段合并后单独输出，可撤销',
-    });
+    editWithNotice(d => d.mergeSegmentWithPrevious(segmentId), '已移除切点并合并相邻片段，优先保留内容', 'info');
   };
 
   // 切换分段决策
@@ -828,16 +903,25 @@ export const CutterPage: React.FC<CutterPageProps> = ({
   };
 
   const handleOutputMode = (mode: OutputMode) => {
+    if (!draft || mode === outputMode) return;
     if (mode !== 'custom' && outputMode === 'custom' && outputs.some(output => output.segmentIds.length > 1)) {
       setConfirmOutputModeSwitch(mode);
       return;
     }
-    commitDraftChange(d => d.setOutputMode(mode));
+    const change = commitDraftChange(d => d.setOutputMode(mode));
+    if (change && mode === 'custom' && draft.getSegments().filter(s => s.decision === 'keep').length >= 2
+      && !draft.getOutputs().some(output => output.segmentIds.length > 1)) {
+      setSelectingOutputs(true);
+    }
   };
 
   const handleCombineOutputs = () => {
-    commitDraftChange(d => d.combineSegments(selectedOutputSegments));
-    setNotice({ type: 'success', message: '已合成一个输出文件，按原视频顺序拼接；可撤销' });
+    const selected = new Set(selectedOutputSegments);
+    if (outputs.some(group => group.segmentIds.length === selected.size && group.segmentIds.every(id => selected.has(id)))) {
+      setNotice({ type: 'info', message: '所选片段已在同一个文件中，无需重复合成' });
+      return;
+    }
+    editWithNotice(d => d.combineSegments(selectedOutputSegments), '已合成一个输出文件，将按原视频顺序拼接');
   };
 
   // 切换导出模式 (无损秒切 vs 智能降码)
@@ -847,7 +931,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
       d.exportPrecision = mode === 'precise' ? 'frame' : 'keyframe';
       if (mode !== 'compress') {
         d.compress = undefined;
-        setShowCompressSettings(false);
+        setPanel(null);
         setMainViewportMode('player');
       } else {
         d.compress = d.compress || {
@@ -1089,6 +1173,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
     const defaultTitle = currentPlanTitle || metadata.fileName.replace(/\.[^/.]+$/, '');
     setPlanTitleInput(defaultTitle);
     setSaveMode(currentPlanId && !boundPlanBusy ? 'update' : 'new');
+    setSaveError('');
     setShowSaveModal(true);
   };
 
@@ -1096,7 +1181,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
   const handleConfirmSavePlan = async () => {
     const trimmedTitle = planTitleInput.trim();
     if (!trimmedTitle || !draft || !metadata || !window.electronAPI || savingRef.current || (saveMode === 'update' && boundPlanBusy)) return;
-    savingRef.current = true; setSaving(true);
+    savingRef.current = true; setSaving(true); setSaveError('');
     const epoch = loadEpoch.current;
     try {
       if (!draft.getOutputs().length) throw new Error('请至少保留一个片段');
@@ -1125,7 +1210,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
       });
       if (onPlanSaved) onPlanSaved();
     } catch (err: any) {
-      if (epoch === loadEpoch.current) setNotice({ type: 'error', message: err.message || '保存方案失败' });
+      if (epoch === loadEpoch.current) setSaveError(err.message || '保存方案失败');
     } finally { savingRef.current = false; setSaving(false); }
   };
 
@@ -1223,6 +1308,16 @@ export const CutterPage: React.FC<CutterPageProps> = ({
     </div>
   );
 
+  const noticeBar = notice && (
+    <NoticeBar notice={notice} dismiss={dismissNotice} undo={notice.undo ? () => {
+      if (notice.undo?.draft !== draft || notice.undo.version !== versionRef.current || !history.length) return;
+      dismissNotice(notice);
+      handleUndo();
+    } : undefined} />
+  );
+  const canCombine = segments.filter(segment => segment.decision === 'keep').length >= 2;
+  const hasGroups = outputs.some(output => output.segmentIds.length > 1);
+
   // 空状态视图
   if (!metadata || !selectionReady) {
     if (sourceConfirmation) return (
@@ -1235,7 +1330,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
         <p>这个方案没有记录创建时的文件身份，软件无法确认当前文件是否被替换。同名、同时长也不能证明是原片。请确认当前素材与方案对应，确认后才使用原切点。</p>
         <button className="rounded bg-blue-600 px-4 py-2 mr-3" onClick={confirmSource}>确认对应并打开</button>
         <button className="rounded bg-white/10 px-4 py-2" onClick={cancelVideoPreparation}>取消</button>
-        {notice && <p className="text-rose-300">{notice.message}</p>}
+        {noticeBar}
       </div>
     );
     return (
@@ -1260,29 +1355,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
             className="hidden"
           />
 
-          {notice && (
-            <div
-              className={`p-3 rounded-xl border text-xs flex items-center justify-between transition-all shadow-lg ${
-                notice.type === 'success'
-                  ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
-                  : notice.type === 'warning'
-                  ? 'bg-amber-500/15 border-amber-500/30 text-amber-300'
-                  : 'bg-rose-500/15 border-rose-500/30 text-rose-300'
-              }`}
-            >
-              <div className="flex items-center gap-2 font-medium">
-                {notice.type === 'success' ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                ) : (
-                  <AlertCircle className="w-4 h-4 shrink-0" />
-                )}
-                <span>{notice.message}</span>
-              </div>
-              <button onClick={() => setNotice(null)} className="text-zinc-400 hover:text-white text-xs px-1">
-                ✕
-              </button>
-            </div>
-          )}
+          {noticeBar}
 
           <div
             onClick={handleChooseFile}
@@ -1312,7 +1385,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
                 : '点击或直接拖入待裁剪视频'}
             </h3>
             <p className="text-xs text-zinc-400 max-w-[420px] text-center leading-relaxed">
-              支持直接将 MP4、MKV、MOV、TS 等视频拖入本框。由 FFprobe 在后台建立物理 I-Frame 关键帧索引，严格贯彻向左吸附保全铁律。
+              支持 MP4、MKV、MOV、FLV、TS 等格式。打开视频后，在时间轴上添加切点，再选择要保留的片段。
             </p>
             <button
               onClick={(e) => {
@@ -1332,7 +1405,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
                 快捷键支持：<b>空格键</b> 播放/暂停，<b>C 键</b> 插入切点，<b>左右方向键</b> 逐帧微调，<b>Ctrl+Z</b> 撤销切点
               </span>
             </span>
-            <span className="font-mono text-zinc-400">向左吸附前向 I 帧已全局锁定</span>
+            <span>快速无损保留原画质，精确导出按帧裁剪</span>
           </div>
         </div>
       </div>
@@ -1387,7 +1460,6 @@ export const CutterPage: React.FC<CutterPageProps> = ({
               onTimeUpdate={(ms) => setCurrentTimeMs(ms)}
               onPlayStateChange={(playing) => setIsPlaying(playing)}
               onInsertCut={handleInsertCut}
-              aspectRatioMode={aspectRatioMode}
               auditionRange={auditionRange}
               onAuditionEnd={() => setAuditionRange(null)}
             >
@@ -1442,7 +1514,6 @@ export const CutterPage: React.FC<CutterPageProps> = ({
               shortcutsEnabled={shortcutsEnabled}
               viewMode={compareViewMode}
               onViewModeChange={setCompareViewMode}
-              aspectRatioMode={aspectRatioMode}
               onAddSample={handleAddCompareSample}
               onDeleteSample={handleDeleteCompareSample}
               onResetDefaultSamples={handleResetDefaultCompareSamples}
@@ -1457,6 +1528,9 @@ export const CutterPage: React.FC<CutterPageProps> = ({
         {/* 2. 主时间轴控制台 */}
         <div className="shrink-0">
           <Timeline
+            ref={timelineRef}
+            expanded={isExpandedView}
+            onToggleExpanded={canExpand ? () => setExpandedView(value => !value) : undefined}
             durationMs={metadata.durationMs}
             currentTimeMs={currentTimeMs}
             keyframes={metadata.keyframes}
@@ -1474,7 +1548,6 @@ export const CutterPage: React.FC<CutterPageProps> = ({
             onToggleMute={playbackAudio.toggleMuted}
             isActive={isActive}
             playbackEnabled={mainViewportMode === 'player' && !isLoading}
-            aspectRatioMode={aspectRatioMode}
             onSeek={(ms) => {
               setAuditionRange(null);
               playerRef.current?.seekTo(ms);
@@ -1498,7 +1571,6 @@ export const CutterPage: React.FC<CutterPageProps> = ({
               setAuditionRange(null);
               playerRef.current?.stepSeconds(sec);
             }}
-            onToggleAspectRatio={(mode) => setAspectRatioMode(mode)}
             onInsertCut={handleInsertCut}
             onDoubleClickBlank={(ms) => {
               if (mainViewportMode === 'compare') {
@@ -1508,7 +1580,8 @@ export const CutterPage: React.FC<CutterPageProps> = ({
           />
         </div>
 
-        {/* 3. 分段卡片流工具条与撤销重做控制 */}
+        {/* 大图只收起时间轴之后的区域，播放器和时间轴始终挂载。 */}
+        <div hidden={isExpandedView} className={isExpandedView ? 'hidden' : 'flex flex-col gap-2 shrink-0 min-w-0'}>
         <div className="flex items-center justify-between gap-3 h-8 shrink-0 min-w-0 select-none">
           {/* 左侧核心操作区：恒定单行防折行 */}
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0 whitespace-nowrap">
@@ -1623,7 +1696,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
                 <Keyboard className="w-3.5 h-3.5" />
                 <span className="hidden md:inline">快捷键</span>
               </button>
-              <div className="absolute right-0 top-full mt-1.5 hidden group-hover:block group-focus-within:block z-50 w-64 p-3 rounded-xl bg-[#161a24]/95 border border-white/15 shadow-2xl backdrop-blur-md text-[11px] text-zinc-300 pointer-events-none">
+              <div className="absolute right-0 bottom-full mb-1.5 hidden group-hover:block group-focus-within:block z-50 w-72 p-3 rounded-xl bg-[#161a24]/95 border border-white/15 shadow-2xl backdrop-blur-md text-[11px] text-zinc-300 pointer-events-none">
                 <div className="font-semibold text-white mb-2 pb-1.5 border-b border-white/10 flex items-center justify-between font-sans">
                   <span>常用快捷键</span>
                   <span className="text-[10px] text-zinc-400 font-normal">悬停速查</span>
@@ -1656,8 +1729,14 @@ export const CutterPage: React.FC<CutterPageProps> = ({
                     <span className="text-zinc-400 font-sans">重做</span>
                     <kbd className="bg-white/10 text-zinc-200 px-1 py-0.5 rounded text-[10px]">Ctrl+Y</kbd>
                   </div>
-                  <div className="text-[10px] text-zinc-400 pt-1.5 border-t border-white/5 font-sans leading-relaxed">
-                    长按切点可拖动 · 双击就地改时间 · 点击卡片切换保留
+                  <div className="flex items-center justify-between">
+                    <span className="text-zinc-400 font-sans">切换大图模式</span><kbd>F</kbd>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-zinc-400 font-sans">先关弹窗、浮层或时间气泡，再退出大图</span><kbd>Esc</kbd>
+                  </div>
+                  <div className="text-[11px] text-zinc-400 pt-1.5 border-t border-white/5 font-sans leading-relaxed">
+                    长按切点可拖动 · 双击就地改时间<br />点卡片内开关切换保留/丢弃
                   </div>
                 </div>
               </div>
@@ -1665,19 +1744,20 @@ export const CutterPage: React.FC<CutterPageProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-xs shrink-0 min-h-[28px]" aria-label="合并片段工具栏">
+        {outputMode === 'custom' && <div className="flex flex-wrap items-center gap-2 text-xs shrink-0 min-h-[28px]" aria-label="合并片段工具栏">
+          {!canCombine && <span className="text-zinc-400">至少需要 2 个保留片段才可合并</span>}
           {!selectingOutputs ? (
             <button
-              disabled={segments.filter(segment => segment.decision === 'keep').length < 2}
+              disabled={!canCombine}
               onClick={() => setSelectingOutputs(true)}
               className="px-2.5 py-1 rounded-lg border border-white/20 text-zinc-200 hover:bg-white/10 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
               title={
-                segments.filter(segment => segment.decision === 'keep').length < 2
+                !canCombine
                   ? '至少需要 2 个保留片段才可合并'
                   : '任意选择保留片段，合成一个输出文件'
               }
             >
-              选择合并片段
+              {hasGroups ? '继续合并片段' : '选择合并片段'}
             </button>
           ) : (
             <div className="flex items-center gap-2">
@@ -1697,13 +1777,13 @@ export const CutterPage: React.FC<CutterPageProps> = ({
                 取消选择
               </button>
               <span className="text-zinc-400 hidden sm:inline">
-                {outputMode === 'single' ? '选中片段合成一个文件，其余片段分别输出' : '按原视频顺序拼接，丢弃片段不参与'}
+                按原视频顺序拼接，丢弃片段不参与
               </span>
             </div>
           )}
 
           {/* 自定义合并时的片段拆解管理清单（直接平铺展示在工具栏后方，彻底消除原卡片下方独立面板） */}
-          {outputMode === 'custom' && outputs.some(output => output.segmentIds.length > 1) && (
+          {hasGroups && (
             <div className="flex-1 basis-[320px] min-w-0 max-h-[76px] overflow-y-auto space-y-1.5" aria-label="已合并文件清单">
               {outputs.map((output, index) => output.segmentIds.length > 1 ? (
                 <div key={output.segmentIds.join(',')} className="flex w-full min-w-0 items-center gap-1 px-2 py-0.5 rounded-lg bg-purple-950/40 border border-purple-500/30 text-xs text-zinc-300">
@@ -1717,7 +1797,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
                         <button
                           aria-label={`从文件 ${index + 1} 移出第 ${segments.find(segment => segment.id === id)?.index} 段`}
                           title="移出此段，单独输出"
-                          onClick={() => commitDraftChange(d => d.separateSegments([id]))}
+                          onClick={() => editWithNotice(d => d.separateSegments([id]), '已移出该片段，将单独输出')}
                           className="px-0.5 rounded hover:bg-white/20 text-zinc-400 hover:text-white"
                         >
                           ×
@@ -1727,7 +1807,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
                   ))}
                   </div>
                   <button
-                    onClick={() => commitDraftChange(d => d.separateSegments(output.segmentIds))}
+                    onClick={() => editWithNotice(d => d.separateSegments(output.segmentIds), '已拆开本组片段，将分别输出')}
                     className="shrink-0 whitespace-nowrap ml-1 px-1.5 py-0.5 rounded bg-purple-500/20 hover:bg-purple-500/30 text-violet-300 text-[10px] border border-purple-500/30 transition-colors"
                     aria-label={`将文件 ${index + 1} 拆开输出`}
                     title="将本组所有片段拆开，分别输出"
@@ -1738,7 +1818,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
               ) : null)}
             </div>
           )}
-        </div>
+        </div>}
 
         {/* 4. 精炼双行分段卡片流 */}
         <div className="shrink-0 min-h-0">
@@ -1766,33 +1846,10 @@ export const CutterPage: React.FC<CutterPageProps> = ({
           />
         </div>
 
-        {/* 5. 底部固定状态 Dock 栏 (建立顶级 relative z-50 层叠上下文，彻底杜绝任何下层视窗横穿切断弹窗) */}
-        <div className="mt-auto shrink-0 pt-0.5 pb-0.5 relative z-50">
-          <div className="px-3 py-1 rounded-xl bg-[#161b22]/95 border border-white/10 shadow-xl backdrop-blur-md flex flex-wrap 2xl:flex-nowrap items-center justify-between gap-2 min-w-0">
-            {/* 左侧：实时预定产物文件名预览与目录控制胶囊 */}
-            <div className="flex items-center shrink min-w-0">
-              {safeOutputPath ? (
-                <div className="flex items-center bg-black/40 px-2 py-0.5 rounded-lg border border-white/10 shrink min-w-0 gap-1.5 group hover:border-white/25 transition-all">
-                  <button
-                    onClick={handleOpenOutputFolder}
-                    className="flex items-center gap-1.5 text-xs font-mono text-zinc-300 hover:text-white transition-colors truncate focus-visible:outline-none"
-                    title={`点击在系统资源管理器中打开目标目录\n预定保存完整路径: ${safeOutputPath}`}
-                  >
-                    <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                    <span className="text-zinc-400 shrink-0">预定:</span>
-                    <span className="text-sky-300 font-bold max-w-[140px] sm:max-w-[220px] 2xl:max-w-[320px] truncate">
-                      {safeOutputPath.split(/[\\/]/).pop()}
-                    </span>
-                  </button>
-                </div>
-              ) : (
-                <span className="text-zinc-500 text-xs font-mono select-none">未选择保存路径</span>
-              )}
-            </div>
-
-            {/* 中间：输出方式平铺胶囊组（彻底去除原生白底下拉框） */}
-            <div className="flex items-center bg-black/40 border border-white/10 p-0.5 rounded-lg text-xs font-medium select-none shrink-0 mx-0.5" role="group" aria-label="输出方式">
-              <span className="text-[11px] text-zinc-400 pl-1.5 pr-1 shrink-0">输出:</span>
+        {/* 输出方式与导出操作始终同一行 */}
+        <div className="shrink-0 py-0.5 relative z-40" role="group" aria-label="导出工具栏">
+          <div className="px-2 xl:px-3 py-1 rounded-xl bg-[#161b22]/95 border border-white/10 shadow-xl backdrop-blur-md flex items-center justify-between gap-1 min-w-0 whitespace-nowrap">
+            <div className="flex items-center bg-black/40 border border-white/10 p-0.5 rounded-lg text-xs font-medium select-none shrink-0 mx-0.5 max-xl:[&>button]:px-1.5" role="group" aria-label="输出方式">
               <button
                 type="button"
                 onClick={() => handleOutputMode('separate')}
@@ -1835,7 +1892,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
             </div>
 
             {/* 右侧动作按钮组 */}
-            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 ml-auto lg:ml-0 relative z-50">
+            <div className="flex items-center gap-1 xl:gap-2 shrink-0 relative">
               {/* 空间编辑转码升轨状态指示 */}
               {hasSpatialActive && !isPreciseMode && (
                 <div
@@ -1843,13 +1900,13 @@ export const CutterPage: React.FC<CutterPageProps> = ({
                   title="检测到已配置画面空间修饰（裁切/遮罩），系统已自动升轨为智能转码，确保滤镜生效，同时保持无损原声音频"
                 >
                   <span className="w-1.5 h-1.5 rounded-full bg-purple-400 animate-pulse" />
-                  <span className="hidden sm:inline">智能转码升轨</span>
-                  <span className="sm:hidden">转码</span>
+                  <span className="hidden xl:inline">智能转码升轨</span>
+                  <span className="xl:hidden">转码</span>
                 </div>
               )}
 
               {/* 模式选择胶囊：快速无损 vs 精确导出 vs 智能降码 */}
-              <div className="flex items-center bg-black/40 border border-white/10 p-0.5 rounded-lg text-xs font-medium">
+              <div className="flex items-center bg-black/40 border border-white/10 p-0.5 rounded-lg text-xs font-medium max-xl:[&>button]:px-1.5" role="group" aria-label="导出模式">
                 <button
                   onClick={() => handleToggleExportMode('lossless')}
                   className={`px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-md flex items-center gap-1 transition-all ${
@@ -1945,9 +2002,10 @@ export const CutterPage: React.FC<CutterPageProps> = ({
               {/* 若开启了智能降码，显示设置按钮 */}
               {isCompressMode && (
                 <button
-                  onClick={() => setShowCompressSettings(!showCompressSettings)}
+                  ref={compressButtonRef} aria-label="智能降码参数" aria-expanded={panel === 'compress'}
+                  onClick={() => setPanel(panel === 'compress' ? null : 'compress')}
                   className={`p-1 rounded-lg border text-xs flex items-center gap-1 transition-all active:scale-95 ${
-                    showCompressSettings
+                    panel === 'compress'
                       ? 'bg-purple-600 text-white border-purple-400 shadow-md shadow-purple-600/30'
                       : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white border-white/10'
                   }`}
@@ -1958,8 +2016,8 @@ export const CutterPage: React.FC<CutterPageProps> = ({
               )}
 
               {/* 智能降码渐进式参数面板 Popover */}
-              {isCompressMode && showCompressSettings && (
-                <div
+              {isCompressMode && panel === 'compress' && (
+                <div ref={panelRef} role="region" aria-label="智能降码参数"
                   className="absolute bottom-11 right-0 z-50 w-[380px] max-h-[calc(100vh-140px)] overflow-y-auto bg-[#161a24] border border-white/15 rounded-2xl shadow-2xl p-4 flex flex-col gap-3.5 backdrop-blur-xl animate-in fade-in zoom-in-95 select-none"
                   onClick={(e) => e.stopPropagation()}
                 >
@@ -1969,7 +2027,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
                       <span className="text-xs font-bold text-white">智能降码预设与画质微调</span>
                     </div>
                     <button
-                      onClick={() => setShowCompressSettings(false)}
+                      onClick={() => setPanel(null)}
                       className="text-zinc-400 hover:text-white text-xs px-1 hover:bg-white/10 rounded transition-colors"
                     >
                       ✕
@@ -1981,7 +2039,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
                   {/* 【🔍 预览画质与细节对比】核心入口 */}
                   <button
                     onClick={() => {
-                      setShowCompressSettings(false);
+                      setPanel(null);
                       setMainViewportMode('compare');
                     }}
                     className="w-full py-2 rounded-xl bg-purple-600/30 hover:bg-purple-600/50 text-purple-200 hover:text-white border border-purple-500/40 text-xs font-semibold flex items-center justify-center gap-2 transition-all shadow-md active:scale-98"
@@ -1992,18 +2050,34 @@ export const CutterPage: React.FC<CutterPageProps> = ({
                 </div>
               )}
 
-              <label
-                className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-zinc-800/80 hover:bg-zinc-700/80 border border-white/10 text-xs text-zinc-300 hover:text-white cursor-pointer select-none transition-colors shrink-0"
-                title="勾选后仅导出动态视频和全部音轨，剥离固定封面、字幕和附件。取消勾选会请求保留全部轨道。"
-              >
-                <input
-                  type="checkbox"
-                  checked={stripOriginalCover}
-                  onChange={(e) => handleToggleCover(e.target.checked)}
-                  className="w-3.5 h-3.5 accent-blue-500 rounded cursor-pointer"
-                />
-                <span className="text-[11px] whitespace-nowrap">仅留音视频</span>
-              </label>
+              <button ref={exportButtonRef} type="button" aria-expanded={panel === 'export'}
+                title={stripOriginalCover ? '查看预定文件名与轨道选项' : '已选择保留全部轨道'}
+                onClick={() => setPanel(panel === 'export' ? null : 'export')}
+                className="relative flex items-center gap-1.5 rounded-lg border border-white/10 px-2 py-1 bg-zinc-800 text-xs text-zinc-200 hover:bg-zinc-700 aria-expanded:border-blue-400/70 aria-expanded:text-blue-200">
+                <SlidersHorizontal size={14} />导出选项
+                {!stripOriginalCover && <span aria-label="保留全部轨道" role="img" className="absolute -right-1 -top-1 rounded-full bg-amber-400 ring-2 ring-zinc-900 w-2 h-2" />}
+              </button>
+              {panel === 'export' && (
+                <div ref={panelRef} role="region" aria-label="导出选项"
+                  className="absolute bottom-11 right-28 z-50 w-[340px] rounded-2xl border border-white/15 bg-[#161a24] p-4 shadow-2xl text-xs whitespace-normal">
+                  <div className="mb-3 flex items-center justify-between">
+                    <strong className="text-white">导出选项</strong>
+                    <button aria-label="关闭导出选项" onClick={() => setPanel(null)} className="p-1 text-zinc-400 hover:text-white"><X size={14} /></button>
+                  </div>
+                  <p className="mb-1.5 text-zinc-400">预定输出文件名</p>
+                  <button onClick={handleOpenOutputFolder} disabled={!safeOutputPath} title={safeOutputPath} aria-label="打开目标输出目录"
+                    className="flex w-full items-center gap-2 rounded-lg border border-white/10 bg-black/30 p-2 text-left text-sky-300 hover:border-sky-400/50 disabled:opacity-50">
+                    <FolderOpen className="shrink-0 text-amber-400" size={16} />
+                    <span className="max-h-24 overflow-auto break-all">{safeOutputPath ? safeOutputPath.split(/[\\/]/).pop() : '暂无可用路径'}</span>
+                  </button>
+                  <label className="mt-4 flex items-center gap-2 text-zinc-100 cursor-pointer">
+                    <input type="checkbox" checked={stripOriginalCover} onChange={e => handleToggleCover(e.target.checked)}
+                      className="w-3.5 h-3.5 accent-blue-500 cursor-pointer" />
+                    仅留音视频
+                  </label>
+                  <p className="mt-1.5 pl-5 text-zinc-400 leading-relaxed">勾选后只保留动态视频和全部音轨，移除固定封面、字幕和附件。取消勾选会请求保留全部轨道。</p>
+                </div>
+              )}
 
               {/* 存为方案按钮 */}
               <button
@@ -2020,7 +2094,9 @@ export const CutterPage: React.FC<CutterPageProps> = ({
                 disabled={executing || boundPlanBusy || isLoading || keptDurationMs === 0}
                 onClick={() => handleExecuteCut()}
                 className={`px-3 py-1 rounded-lg text-white text-xs font-bold flex items-center gap-1.5 transition-all shadow-lg active:scale-95 shrink-0 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed ${
-                  isCompressMode
+                  isPreciseMode
+                    ? 'bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 shadow-blue-500/20 border border-blue-400/30 focus-visible:ring-blue-400'
+                    : isCompressMode
                     ? 'bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 shadow-purple-500/20 border border-purple-400/30 focus-visible:ring-purple-400'
                     : 'bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 shadow-emerald-500/20 border border-emerald-400/30 focus-visible:ring-emerald-400'
                 }`}
@@ -2046,38 +2122,10 @@ export const CutterPage: React.FC<CutterPageProps> = ({
             </div>
           </div>
         </div>
+        </div>
       </div>
 
-      {/* 6. 就近浮动通知 Toast */}
-      {notice && (
-        <div
-          className={`absolute bottom-20 left-1/2 -translate-x-1/2 z-50 max-w-[700px] w-auto px-4 py-2.5 rounded-2xl border text-xs flex items-center gap-3 shadow-2xl backdrop-blur-md transition-all animate-in fade-in slide-in-from-bottom-3 ${
-            notice.type === 'success'
-              ? 'bg-[#12261e]/95 border-emerald-500/40 text-emerald-200 shadow-emerald-950/50'
-              : notice.type === 'warning'
-              ? 'bg-[#291f0c]/95 border-amber-500/40 text-amber-200 shadow-amber-950/50'
-              : 'bg-[#281316]/95 border-rose-500/40 text-rose-200 shadow-rose-950/50'
-          }`}
-        >
-          <div className="flex items-center gap-2 font-medium">
-            {notice.type === 'success' ? (
-              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-            ) : (
-              <AlertCircle className="w-4 h-4 shrink-0" />
-            )}
-            <span className="truncate max-w-[450px]">{notice.message}</span>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0 ml-auto">
-            <button
-              onClick={() => setNotice(null)}
-              className="text-zinc-400 hover:text-white text-xs px-1 hover:bg-white/10 rounded transition-colors"
-            >
-              ✕
-            </button>
-          </div>
-        </div>
-      )}
+      {noticeBar && <div className={`absolute ${workbenchMode === 'spatial' ? 'top-20' : 'top-5'} left-1/2 -translate-x-1/2 z-30 max-w-[60%] max-h-[30%] overflow-y-auto`}>{noticeBar}</div>}
 
       {/* 7. 保存方案弹窗 (暗黑质感模态框) */}
       {showSaveModal && (
@@ -2129,7 +2177,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
                 )}
 
                 {/* 方案名称输入框 */}
-                {notice?.type === 'error' && <p role="alert" className="text-xs text-rose-300 break-words">{notice.message}</p>}
+                {saveError && <p role="alert" className="text-xs text-rose-300 break-words">{saveError}</p>}
                 <div className="space-y-1.5">
                   <label className="text-[11px] font-medium text-zinc-400 block">
                     方案名称
@@ -2143,8 +2191,6 @@ export const CutterPage: React.FC<CutterPageProps> = ({
                       if (e.key === 'Enter') {
                         e.preventDefault();
                         handleConfirmSavePlan();
-                      } else if (e.key === 'Escape') {
-                        setShowSaveModal(false);
                       }
                     }}
                     placeholder="输入方案名称..."

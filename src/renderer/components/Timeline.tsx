@@ -16,6 +16,8 @@ import {
   Minus,
   Plus,
   Trash2,
+  Maximize2,
+  Minimize2,
   Volume1,
   Volume2,
   VolumeX,
@@ -40,6 +42,10 @@ interface CutPopoverState {
   errorMsg?: string;
 }
 
+export interface TimelineRef {
+  closeCutPopover: () => boolean;
+}
+
 interface TimelineProps {
   durationMs: number;
   currentTimeMs: number;
@@ -49,7 +55,8 @@ interface TimelineProps {
   videoPath?: string;
   timeOriginMs?: number;
   isPlaying?: boolean;
-  aspectRatioMode?: 'auto' | '16:9' | '1:1';
+  expanded: boolean;
+  onToggleExpanded?: () => void;
   onSeek: (timeMs: number) => void;
   onScrub: (timeMs: number) => void;
   onDeleteCut?: (cutMs: number) => void;
@@ -57,7 +64,6 @@ interface TimelineProps {
   onTogglePlay?: () => void;
   onStepFrame?: (deltaFrames: number) => void;
   onStepSeconds?: (seconds: number) => void;
-  onToggleAspectRatio?: (mode: 'auto' | '16:9' | '1:1') => void;
   onInsertCut?: () => void;
   onDoubleClickBlank?: (timeMs: number) => void;
   shortcutsEnabled?: boolean;
@@ -72,7 +78,7 @@ interface TimelineProps {
   onToggleMute?: () => void;
 }
 
-export const Timeline: React.FC<TimelineProps> = ({
+export const Timeline = React.forwardRef<TimelineRef, TimelineProps>(({
   durationMs,
   currentTimeMs,
   keyframes,
@@ -81,7 +87,8 @@ export const Timeline: React.FC<TimelineProps> = ({
   videoPath,
   timeOriginMs = 0,
   isPlaying = false,
-  aspectRatioMode = 'auto',
+  expanded,
+  onToggleExpanded,
   onSeek,
   onScrub,
   onDeleteCut,
@@ -89,7 +96,6 @@ export const Timeline: React.FC<TimelineProps> = ({
   onTogglePlay,
   onStepFrame,
   onStepSeconds,
-  onToggleAspectRatio,
   onInsertCut,
   onDoubleClickBlank,
   shortcutsEnabled = true,
@@ -102,7 +108,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   onVolumeChange,
   onVolumeCommit,
   onToggleMute,
-}) => {
+}, ref) => {
   const timelineRootRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const backgroundRef = useRef<HTMLCanvasElement | null>(null);
@@ -126,6 +132,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   const [zoom, setZoom] = useState(1); // 1x ~ 8x 缩放倍数
   const [viewStartMs, setViewStartMs] = useState(0); // 视窗起始时间 (ms)
   const [selectedCutMs, setSelectedCutMs] = useState<number | null>(null);
+  const [hoveredCut, setHoveredCut] = useState<number | null>(null);
   const [trackWidth, setTrackWidth] = useState(800);
 
   // 切点长按拖拽状态
@@ -190,14 +197,20 @@ export const Timeline: React.FC<TimelineProps> = ({
     setViewStartMs(0);
   };
 
-  // 键盘快捷键监听 Delete 删除选中的切点 & Escape 取消输入气泡
+  // 工作台按层处理 Esc，避免同一次按键又关闭大图。
+  React.useImperativeHandle(ref, () => ({
+    closeCutPopover() {
+      if (!popoverState.visible) return false;
+      setPopoverState(previous => ({ ...previous, visible: false }));
+      return true;
+    },
+  }), [popoverState.visible]);
+
+  useEffect(() => { setHoveredCut(null); }, [cuts, clampedViewStartMs, visibleDurationMs, trackWidth, isActive, expanded]);
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!shortcutsEnabled || e.defaultPrevented) return;
-      if (e.key === 'Escape') {
-        setPopoverState((p) => (p.visible ? { ...p, visible: false } : p));
-        return;
-      }
       if ((e.key === 'Delete' || e.key === 'Backspace') && selectedCutMs !== null && onDeleteCut) {
         const target = e.target as HTMLElement;
         if (popoverState.visible || !timelineRootRef.current?.contains(target) ||
@@ -460,7 +473,11 @@ export const Timeline: React.FC<TimelineProps> = ({
     return Math.round(clampedViewStartMs + ratio * visibleDurationMs);
   };
 
+  const hitCut = (x: number, width: number) =>
+    cuts.findIndex(ms => Math.abs((ms - clampedViewStartMs) / visibleDurationMs * width - x) <= 8);
+
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    setHoveredCut(null);
     e.currentTarget.focus({ preventScroll: true });
     // 中键或右键：进入视窗平移模式
     if (e.button === 1 || e.button === 2) {
@@ -479,15 +496,7 @@ export const Timeline: React.FC<TimelineProps> = ({
     const rect = canvas.getBoundingClientRect();
     const clickX = e.clientX - rect.left;
 
-    // 检查是否点击在某个切点旗标附近 (±8px 热区)
-    let hitCutIdx = -1;
-    for (let i = 0; i < cuts.length; i++) {
-      const cx = ((cuts[i] - clampedViewStartMs) / visibleDurationMs) * rect.width;
-      if (Math.abs(cx - clickX) <= 8) {
-        hitCutIdx = i;
-        break;
-      }
-    }
+    const hitCutIdx = hitCut(clickX, rect.width);
 
     if (hitCutIdx !== -1) {
       // 记录起始点
@@ -527,6 +536,10 @@ export const Timeline: React.FC<TimelineProps> = ({
   };
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!e.buttons && !popoverState.visible && !isPanningRef.current && !isDraggingRef.current && !cutDragStateRef.current.isDragging) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      setHoveredCut(cuts[hitCut(e.clientX - rect.left, rect.width)] ?? null);
+    }
     // 1. 中键平移视窗
     if (isPanningRef.current && canvasRef.current) {
       const rect = canvasRef.current.getBoundingClientRect();
@@ -801,7 +814,7 @@ export const Timeline: React.FC<TimelineProps> = ({
     <div ref={timelineRootRef} className="timeline-shell w-full flex flex-col gap-1 px-3 py-1.5 rounded-xl bg-[#161b22]/90 border border-white/10 shadow-xl backdrop-blur-md">
       {/* 始终保持一行；宽时播放按钮居中，窄时按两侧实际内容让出空间。 */}
       <div className="timeline-toolbar relative grid items-center gap-2 px-1 min-h-[28px]" aria-label="时间轴控制区">
-        {/* 左侧：时间码与比例切换 + 紧凑内联图例 */}
+        {/* 时间码、大图切换与图例 */}
         <div className="col-start-1 row-start-1 justify-self-start flex items-center gap-2 shrink-0 z-0">
           <div className="flex items-center gap-1.5 font-mono text-xs text-zinc-300">
             <span className="text-white font-bold text-xs bg-black/50 px-1.5 py-0.5 rounded border border-white/10 shadow-inner">
@@ -810,18 +823,15 @@ export const Timeline: React.FC<TimelineProps> = ({
             <span className="text-zinc-500">/</span>
             <span className="text-zinc-400 text-xs">{formatTimecode(durationMs)}</span>
 
-            {onToggleAspectRatio && (
-              <button
-                onClick={() => {
-                  const next = aspectRatioMode === 'auto' ? '16:9' : aspectRatioMode === '16:9' ? '1:1' : 'auto';
-                  onToggleAspectRatio(next);
-                }}
-                className="px-1.5 py-0.5 rounded text-[11px] font-sans text-zinc-400 hover:text-white bg-white/5 hover:bg-white/10 border border-white/10 transition-colors ml-0.5"
-                title="切换画面比例模式 (自适应 / 16:9 / 1:1)"
-              >
-                {aspectRatioMode === 'auto' ? '自适应' : aspectRatioMode === '16:9' ? '16:9' : '1:1'}
-              </button>
-            )}
+            <button
+              type="button" onClick={onToggleExpanded} disabled={!onToggleExpanded}
+              aria-label={expanded ? '退出大图' : '大图模式'} aria-pressed={expanded}
+              title={`${expanded ? '退出大图' : '大图模式'} (F)`}
+              className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-sans whitespace-nowrap text-zinc-300 hover:text-white bg-white/5 hover:bg-white/10 aria-pressed:bg-blue-500/20 aria-pressed:text-blue-300 disabled:opacity-40"
+            >
+              {expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+              <span className="timeline-control-label">{expanded ? '退出大图' : '大图模式'}</span>
+            </button>
           </div>
 
           {/* 紧凑内联图例 (大屏完整展开，小屏微型色标自适应，彻底杜绝重叠) */}
@@ -941,7 +951,11 @@ export const Timeline: React.FC<TimelineProps> = ({
             </div>
           )}
           {playbackEnabled && onVolumeChange && onToggleMute && (
-            <div role="group" aria-label="播放音量" onKeyDown={event => event.stopPropagation()} className="timeline-volume flex shrink-0 items-center gap-1 bg-black/50 border border-white/10 rounded-lg p-0.5 text-[10px]">
+            <div role="group" aria-label="播放音量" onKeyDown={event => {
+              if (event.key === ' ' || event.key === 'Enter' || (event.target instanceof HTMLInputElement && event.key.startsWith('Arrow'))) {
+                event.stopPropagation();
+              }
+            }} className="timeline-volume flex shrink-0 items-center gap-1 bg-black/50 border border-white/10 rounded-lg p-0.5 text-[10px]">
               <button
                 type="button"
                 onClick={onToggleMute}
@@ -1034,7 +1048,7 @@ export const Timeline: React.FC<TimelineProps> = ({
       <div ref={trackWrapperRef} className="relative w-full">
         <div
           className={`relative w-full h-[64px] rounded-xl overflow-hidden border border-white/10 select-none transition-colors ${
-            cutDragState.isDragging ? 'cursor-grabbing' : 'cursor-crosshair'
+            cutDragState.isDragging ? 'cursor-grabbing' : hoveredCut !== null ? 'cursor-grab' : 'cursor-crosshair'
           }`}
         >
           <canvas
@@ -1044,7 +1058,7 @@ export const Timeline: React.FC<TimelineProps> = ({
             onMouseDown={handleMouseDown}
             onMouseMove={handleMouseMove}
             onMouseUp={handleMouseUp}
-            onMouseLeave={handleMouseUp}
+            onMouseLeave={event => { setHoveredCut(null); handleMouseUp(event); }}
             onWheel={handleWheel}
             onContextMenu={(e) => e.preventDefault()}
             className="w-full h-full block"
@@ -1070,6 +1084,13 @@ export const Timeline: React.FC<TimelineProps> = ({
           )}
         </div>
 
+        {hoveredCut !== null && !popoverState.visible && !cutDragState.isDragging && (
+          <div role="tooltip" className="pointer-events-none absolute bottom-full mb-1 z-30 flex items-center gap-2 -translate-x-1/2 whitespace-nowrap rounded-lg border border-amber-300/30 bg-zinc-950 px-3 py-1.5 shadow-lg text-xs text-zinc-100"
+            style={{ left: Math.max(138, Math.min(trackWidth - 138, (hoveredCut - clampedViewStartMs) / visibleDurationMs * trackWidth)) }}>
+            <span className="font-mono text-amber-300">{formatTimecode(hoveredCut, true)}</span>
+            长按拖动 · 双击改时间
+          </div>
+        )}
         {/* 悬浮微型画格小窗预览 (Scrub Thumbnail Preview) */}
         <TimelineThumbnailPreview
           videoPath={videoPath}
@@ -1150,4 +1171,4 @@ export const Timeline: React.FC<TimelineProps> = ({
       </div>
     </div>
   );
-};
+});

@@ -1,7 +1,7 @@
 import React, { useRef, useEffect, useState } from 'react';
 import { Segment, RetentionDecision } from '../../shared/types';
 import { formatTimecode, parseTimecodeToMs } from './VideoPlayer';
-import { Play, ArrowRight, Clock, Trash2 } from 'lucide-react';
+import { Play, ArrowRight, Clock, FoldHorizontal } from 'lucide-react';
 
 interface SegmentCardsGridProps {
   selectingOutputs?: boolean;
@@ -209,9 +209,10 @@ const SegmentCardItem: React.FC<SegmentCardItemProps> = ({
 }) => {
   const isKept = seg.decision === 'keep';
   const durationSec = (seg.durationMs / 1000).toFixed(1);
-  const canDelete = totalSegments > 1 && Boolean(onMergeWithPrevious);
+  const canMerge = totalSegments > 1 && Boolean(onMergeWithPrevious);
+  const mergeLabel = idx === 0 ? '移除切点，与下一段连成一段' : '移除切点，与上一段连成一段';
 
-  const handleDelete = () => {
+  const handleMerge = () => {
     if (!onMergeWithPrevious) return;
     if (idx === 0 && nextSegmentId) {
       // 第一段：删除其后置切点，将此段合并至下一段
@@ -322,19 +323,20 @@ const SegmentCardItem: React.FC<SegmentCardItemProps> = ({
           </div>
         </div>
 
-        {/* 右：时长 + 删除合并 + 试听 */}
+        {/* 时长、移除切点与试听 */}
         <div className="flex items-center gap-1 shrink-0">
           <span className="text-[10px] text-zinc-400 font-mono flex items-center gap-0.5 bg-black/40 px-1.5 py-0.5 rounded border border-white/5 whitespace-nowrap">
             {outputNumber ? <span className="text-violet-200" title={`文件 ${outputNumber} · 时长 ${durationSec} 秒`}>文件 {outputNumber}</span> : <><Clock className="w-2.5 h-2.5 text-zinc-400" /><span>{durationSec}s</span></>}
           </span>
 
-          {canDelete && (
+          {canMerge && (
             <button
-              onClick={handleDelete}
+              onClick={handleMerge}
               className="p-1 rounded text-amber-400/80 hover:text-amber-300 hover:bg-amber-500/15 transition-all text-[10px] flex items-center active:scale-95"
-              title={idx === 0 ? '移除切点：与下一段连成连续区间' : '移除切点：与上一段连成连续区间'}
+              title={mergeLabel}
+              aria-label={mergeLabel}
             >
-              <Trash2 className="w-3 h-3" />
+              <FoldHorizontal className="w-3.5 h-3.5" />
             </button>
           )}
 

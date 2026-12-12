@@ -20,12 +20,12 @@ interface VideoPlayerProps {
   videoPath: string; durationMs: number; fps?: number; isActive?: boolean; shortcutsEnabled?: boolean;
   videoWidth?: number; videoHeight?: number; displayAspectRatio?: number; children?: React.ReactNode;
   onTimeUpdate: (timeMs: number) => void; onPlayStateChange?: (playing: boolean) => void; onInsertCut?: () => void;
-  aspectRatioMode?: 'auto' | '16:9' | '1:1'; auditionRange?: { startMs: number; endMs: number } | null; onAuditionEnd?: () => void;
+  auditionRange?: { startMs: number; endMs: number } | null; onAuditionEnd?: () => void;
 }
 export { formatTimecode, parseTimecodeToMs } from '../../shared/timeUtils';
 
 export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
-  videoPath, sourceIdentity, savedSeekIndex, durationMs, fps = 30, timeOriginMs = 0, playbackRate = 1, volume = DEFAULT_APP_CONFIG.playbackVolume, muted = true, isActive = true, shortcutsEnabled = true, videoWidth, videoHeight, displayAspectRatio, children, onTimeUpdate, onPlayStateChange, onInsertCut, aspectRatioMode = 'auto', auditionRange, onAuditionEnd, onStreamOpenSettled,
+  videoPath, sourceIdentity, savedSeekIndex, durationMs, fps = 30, timeOriginMs = 0, playbackRate = 1, volume = DEFAULT_APP_CONFIG.playbackVolume, muted = true, isActive = true, shortcutsEnabled = true, videoWidth, videoHeight, displayAspectRatio, children, onTimeUpdate, onPlayStateChange, onInsertCut, auditionRange, onAuditionEnd, onStreamOpenSettled,
 }, ref) => {
   const videoRef = useRef<HTMLVideoElement | null>(null), position = useRef(0), navigationEpoch = useRef(0), navigation = useRef(Promise.resolve());
   const presented = useRef<{ ms: number; at: number } | null>(null), navigating = useRef(false), wantsPlayback = useRef(false), callbacks = useRef({ onTimeUpdate, auditionRange, onAuditionEnd });
@@ -47,9 +47,7 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
     observer.observe(element); return () => observer.disconnect();
   }, []);
   const ratio = displayAspectRatio || (videoWidth && videoHeight ? videoWidth / videoHeight : 16 / 9);
-  const canvasRatio = aspectRatioMode === '16:9' ? 16 / 9 : aspectRatioMode === '1:1' ? 1 : bounds.width / Math.max(1, bounds.height) || ratio;
-  const canvasWidth = Math.min(bounds.width, bounds.height * canvasRatio);
-  const contentWidth = Math.min(canvasWidth, canvasWidth / canvasRatio * ratio);
+  const contentWidth = Math.min(bounds.width, bounds.height * ratio);
   const [preview, setPreview] = useState<{ source: string; path: string; offset: number } | null>(null);
   const [error, setError] = useState(''), [progress, setProgress] = useState<number | null>(null);
   const [navigationError, setNavigationError] = useState('');

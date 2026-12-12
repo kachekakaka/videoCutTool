@@ -1976,35 +1976,9 @@
       color: #fff;
     }
 
-    .v2-btn-link-next {
-      padding: 1px 6px;
-      border-radius: 4px;
-      background: rgba(188, 140, 255, 0.1);
-      border: 1px dashed rgba(188, 140, 255, 0.35);
-      color: #d2a8ff;
-      font-size: 10.5px;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 3px;
-      transition: all 0.18s;
-    }
-
-    .v2-btn-link-next:hover {
-      background: rgba(188, 140, 255, 0.25);
-      color: #fff;
-    }
-
-    .v2-btn-link-next.active {
-      background: rgba(188, 140, 255, 0.3);
-      border: 1px solid #bc8cff;
-      color: #fff;
-      font-weight: 600;
-    }
-
     /* 5. 底部流式集成 Dock 栏 (高度紧凑，彻底杜绝臃肿) */
     .v2-dock-footer {
-      position: static;
+      position: relative;
       margin-top: auto;
       flex-shrink: 0;
       width: 100%;
@@ -2058,9 +2032,25 @@
 
     .v2-dock-controls {
       display: flex;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
+      width: 100%;
+      white-space: nowrap;
       align-items: center;
-      gap: 12px;
+      gap: 8px;
+    }
+
+    #tab-page-cutter-v2.expanded :is(.v2-segment-section, .v2-dock-footer),
+    #tab-page-cutter-v2 [hidden] { display: none; }
+    #v2-merge { display: flex; align-items: center; gap: 8px; padding: 5px 0; font-size: 11px; overflow-x: auto; white-space: nowrap; }
+    #v2-options { position: absolute; bottom: calc(100% + 8px); right: 98px; width: 300px; padding: 14px; background: #161b26; border: 1px solid #ffffff24; border-radius: 12px; box-shadow: 0 8px 28px #0008; display: grid; gap: 12px; white-space: normal; font-size: 12px; }
+    #v2-options-toggle[data-all]::after { content: ' ●'; color: #fbbf24; }
+    #v2-expand[aria-pressed="true"] { color: #93c5fd; background: #2563eb40; }
+    #v2-btn-execute[data-mode="precise"] { background: linear-gradient(110deg, #2563eb, #4f46e5); }
+    #v2-btn-execute[data-mode="compress"] { background: linear-gradient(110deg, #9333ea, #4f46e5); }
+    @media (max-width: 1230px) {
+      #v2-expand span, .v2-dock-controls .v2-pill-seg-lbl { display: none; }
+      .v2-dock-controls { gap: 4px; }
+      .v2-dock-controls .v2-seg-item { padding: 4px 6px; }
     }
 
     .v2-pill-segmented {
@@ -2269,8 +2259,8 @@
           <div class="v2-viewport-overlay">
             <span class="v2-badge-filename">🎬 sample_video_4k.mp4</span>
             <div class="v2-overlay-right">
-              <span class="v2-badge-keyframe">● 物理关键帧已索引 (42)</span>
-              <button class="v2-pill-btn" onclick="switchTab('compress')">🔍 画质对比 (A/B)</button>
+              <span class="v2-badge-keyframe">● 42 个关键帧</span>
+              <button class="v2-pill-btn" onclick="v2Expand(false); switchTab('compress')">🔍 画质对比 (A/B)</button>
             </div>
           </div>
         </div>
@@ -2288,6 +2278,7 @@
               <span class="v2-time-sep">/</span>
               <span id="v2-total-time" class="v2-time-sub">00:02:30.000</span>
             </div>
+            <button id="v2-expand" class="v2-mini-btn" aria-pressed="false" title="大图模式 (F)" onclick="v2Expand()">⛶ <span>大图模式</span></button>
           </div>
 
           <div class="v2-controls-center">
@@ -2349,17 +2340,7 @@
           </div>
         </div>
 
-        <!-- 紧凑单行合并片段工具栏 -->
-        <div style="display: flex; align-items: center; gap: 8px; margin: 4px 0 6px 0; font-size: 11px;">
-          <button type="button" style="padding: 3px 8px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.2); background: rgba(255,255,255,0.05); color: #e6edf3; cursor: pointer;">选择合并片段</button>
-          <div style="display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 6px; background: rgba(188, 140, 255, 0.1); border: 1px solid rgba(188, 140, 255, 0.25); color: #d2a8ff;">
-            <span>文件 1:</span>
-            <span style="background: rgba(255,255,255,0.08); padding: 1px 4px; border-radius: 4px; font-size: 10.5px;">第 1 段 ×</span>
-            <span>→</span>
-            <span style="background: rgba(255,255,255,0.08); padding: 1px 4px; border-radius: 4px; font-size: 10.5px;">第 3 段 ×</span>
-            <button type="button" style="border: none; background: rgba(188,140,255,0.2); color: #fff; font-size: 10px; border-radius: 4px; padding: 1px 4px; cursor: pointer;">全部拆开</button>
-          </div>
-        </div>
+        <div id="v2-merge" hidden></div>
 
         <!-- 双排网格滚动容器 -->
         <div class="v2-cards-grid-scroll" id="v2-cards-container">
@@ -2370,16 +2351,9 @@
       <!-- 5. 全新·精简悬浮毛玻璃 Dock 栏 (高度紧凑，消除大按钮与多余行) -->
       <div class="v2-dock-footer">
         <div class="v2-dock-inner">
-          <div class="v2-dock-stats">
-            <div class="v2-stat-item v2-stat-preview" title="预定产物输出文件名">
-              <span class="v2-stat-lbl">预定:</span>
-              <span class="v2-stat-val text-sky">sample_video_4k_cut.mp4</span>
-            </div>
-          </div>
-
-          <div class="v2-dock-controls" style="display: flex; align-items: center; gap: 8px;">
+          <div class="v2-dock-controls">
             <!-- 输出方式分段药丸 -->
-            <div class="v2-pill-segmented" role="group" aria-label="输出方式">
+            <div class="v2-pill-segmented" role="group" aria-label="输出方式" style="margin-right:auto">
               <span class="v2-pill-seg-lbl">输出方式:</span>
               <button type="button" class="v2-seg-item" id="v2-out-separate" onclick="v2SetOutputMode('separate')">分别输出</button>
               <button type="button" class="v2-seg-item active" id="v2-out-single" onclick="v2SetOutputMode('single')">全部合成</button>
@@ -2399,6 +2373,13 @@
             </div>
 
             <button type="button" id="v2-compress-settings" class="v2-btn-secondary" hidden onclick="protoToggleSettings()">压缩参数</button>
+            <button id="v2-options-toggle" class="v2-btn-secondary" aria-expanded="false" onclick="v2Options()">导出选项</button>
+            <div id="v2-options" hidden>
+              <strong>预定输出文件名</strong>
+              <button class="v2-btn-secondary" title="打开目标输出目录" onclick="showPrototypeNotice('输出目录示意','原型只预览文件名，实际目录由桌面应用打开。')">📂 sample_video_4k_cut.mp4</button>
+              <label><input type="checkbox" checked onchange="document.getElementById('v2-options-toggle').toggleAttribute('data-all', !this.checked)"> 仅留音视频</label>
+              <span>勾选后移除固定封面、字幕和附件。取消勾选会请求保留全部轨道。</span>
+            </div>
             <button type="button" class="v2-btn-secondary" style="padding: 4px 10px; font-size: 12px; border-radius: 6px;" onclick="v2SavePlan()">存为方案</button>
             <button type="button" class="v2-btn-primary" style="padding: 4px 12px; font-size: 12px; border-radius: 6px;" id="v2-btn-execute" onclick="v2Execute()">立即剪辑</button>
           </div>
@@ -3083,7 +3064,9 @@
       if (playbackAudio.volume === 0) setPlaybackVolume(playbackAudio.lastNonzero);
       else { playbackAudio.muted = !playbackAudio.muted; syncPlaybackAudio(); }
     }
-    document.querySelectorAll('.playback-volume-control').forEach(group => group.addEventListener('keydown', event => event.stopPropagation()));
+    document.querySelectorAll('.playback-volume-control').forEach(group => group.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' && event.code !== 'KeyF') event.stopPropagation();
+    }));
     document.getElementById('real-video').addEventListener('loadedmetadata', syncPlaybackAudio);
     syncPlaybackAudio();
 
@@ -4070,8 +4053,17 @@
 
     window.addEventListener('keydown', (e) => {
       if (e.defaultPrevented || isPrototypeModalOpen()) return;
+      if (document.getElementById('tab-page-cutter-v2').classList.contains('active')) {
+        if (!document.getElementById('v2-options').hidden) {
+          if (e.key === 'Escape') v2Options(false);
+          return;
+        }
+        if (document.getElementById('proto-compress-panel').style.display !== 'none') return;
+        if (e.key === 'Escape' && !e.repeat) { v2Expand(false); return; }
+      }
       if (e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
       if (document.getElementById('tab-page-cutter-v2').classList.contains('active')) {
+        if (e.code === 'KeyF' && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && !e.repeat) { e.preventDefault(); v2Expand(); return; }
         if (e.code === 'Space') { e.preventDefault(); v2TogglePlay(); }
         else if (e.code === 'KeyC') { e.preventDefault(); v2InsertCut(); }
         else if (e.code === 'ArrowLeft') { e.preventDefault(); v2StepFrame(-1); }
@@ -4792,8 +4784,9 @@
       currentMs: 83400,
       cuts: [25000, 70000, 110000],
       decisions: { seg_0: 'keep', seg_1: 'discard', seg_2: 'keep', seg_3: 'keep' },
-      outputMode: 'custom',
-      outputGroups: { seg_0: 'group_1', seg_2: 'group_1' }, // 演示跨丢弃段 seg_1，将 seg_0 和 seg_2 成功连结合并为同一个文件！
+      outputMode: 'single',
+      outputGroups: {},
+      selection: null,
       exportMode: 'keyframe',
       isPlaying: false,
       playbackRate: 1.0,
@@ -4805,7 +4798,31 @@
 
     let v2PlayTimer = null;
 
+    function v2Options(open = document.getElementById('v2-options').hidden) {
+      if (open) document.getElementById('proto-compress-panel').style.display = 'none';
+      document.getElementById('v2-options').hidden = !open;
+      document.getElementById('v2-options-toggle').setAttribute('aria-expanded', String(open));
+    }
+    document.addEventListener('pointerdown', event => {
+      if (!event.target.closest('#v2-options, #v2-options-toggle')) v2Options(false);
+      if (!event.target.closest('#proto-compress-panel, #v2-compress-settings') && document.querySelector('#tab-page-cutter-v2.active')) {
+        document.getElementById('proto-compress-panel').style.display = 'none';
+      }
+    });
+    function v2Expand(open = !document.getElementById('tab-page-cutter-v2').classList.contains('expanded')) {
+      if (open && v2State.mode !== 'temporal') return;
+      v2Options(false);
+      document.getElementById('tab-page-cutter-v2').classList.toggle('expanded', open);
+      const button = document.getElementById('v2-expand');
+      const label = open ? '退出大图' : '大图模式';
+      button.querySelector('span').textContent = label;
+      button.title = label + ' (F)';
+      button.setAttribute('aria-pressed', String(open));
+      v2DrawScreen();
+    }
+
     function v2PushHistory() {
+      v2State.selection = null;
       v2State.history.push({
         cuts: [...v2State.cuts],
         decisions: { ...v2State.decisions },
@@ -4818,6 +4835,7 @@
 
     function v2Undo() {
       if (v2State.history.length === 0) return;
+      v2State.selection = null;
       const prev = v2State.history.pop();
       v2State.future.push({
         cuts: [...v2State.cuts],
@@ -4834,6 +4852,7 @@
 
     function v2Redo() {
       if (v2State.future.length === 0) return;
+      v2State.selection = null;
       const next = v2State.future.pop();
       v2State.history.push({
         cuts: [...v2State.cuts],
@@ -4888,20 +4907,36 @@
       return [...groups.values()];
     }
 
-    function v2ToggleLink(curId, nextKeptId) {
+    function v2Combine() {
+      const selected = v2State.selection;
+      if (!selected || selected.size < 2) return;
       v2PushHistory();
-      const files = v2GetOutputFiles();
-      const alreadyLinked = files.some(f => f.some(m => m.id === curId) && f.some(m => m.id === nextKeptId));
+      const group = 'group_' + v2State.history.length;
+      selected.forEach(id => v2State.outputGroups[id] = group);
+      v2RenderAll();
+    }
+
+    function v2Separate(ids) {
+      v2PushHistory();
+      ids.forEach(id => delete v2State.outputGroups[id]);
+      v2RenderAll();
+    }
+
+    function v2RemoveCut(index) {
+      const old = v2GetSegments().map(s => ({ ...s, group: v2State.outputGroups[s.id] }));
+      v2PushHistory();
+      const [left, right] = old.slice(index, index + 2);
+      if (left.decision === 'discard') left.group = right.group;
+      else if (right.decision === 'keep' && left.group !== right.group) left.group = undefined;
+      if (right.decision === 'keep') left.decision = 'keep';
+      old.splice(index + 1, 1);
+      v2State.cuts.splice(index, 1);
       v2State.outputGroups = {};
-      files.forEach((members, index) => members.forEach(member => { v2State.outputGroups[member.id] = `v2_grp_${index}`; }));
-      v2State.outputMode = 'custom';
-      if (alreadyLinked) {
-        delete v2State.outputGroups[nextKeptId];
-      } else {
-        const target = v2State.outputGroups[curId];
-        const source = v2State.outputGroups[nextKeptId];
-        Object.keys(v2State.outputGroups).forEach(id => { if (v2State.outputGroups[id] === source) v2State.outputGroups[id] = target; });
-      }
+      v2State.decisions = {};
+      old.forEach((s, i) => {
+        v2State.decisions['seg_' + i] = s.decision;
+        if (s.group) v2State.outputGroups['seg_' + i] = s.group;
+      });
       v2RenderAll();
     }
 
@@ -5013,6 +5048,8 @@
     }
 
     function v2SwitchMode(mode) {
+      if (mode === 'spatial') v2Expand(false);
+      document.getElementById('v2-expand').disabled = mode !== 'temporal';
       if (mode === 'spatial' && v2State.isPlaying) v2TogglePlay();
       v2State.mode = mode;
       const btnT = document.getElementById('v2-mode-temporal');
@@ -5023,16 +5060,20 @@
     }
 
     async function v2SetOutputMode(mode) {
+      if (mode === v2State.outputMode) return;
       if (!await confirmOutputModeChange(v2State.outputMode, mode, v2GetOutputFiles())) return;
       v2PushHistory();
       v2State.outputMode = mode;
-      if (mode !== 'custom') v2State.outputGroups = {};
+      v2State.outputGroups = {};
+      if (mode === 'custom' && v2GetOutputFiles().length >= 2) v2State.selection = new Set();
       v2RenderAll();
     }
 
     function v2SetExportMode(mode) {
       v2State.exportMode = mode;
-      document.getElementById('v2-keyframe-hint').hidden = mode === 'precise';
+      const hint = document.getElementById('v2-keyframe-hint');
+      hint.textContent = mode === 'precise' ? '逐帧重编 ⓘ' : '关键帧保全 ⓘ';
+      hint.title = mode === 'precise' ? '视频和音频重新编码，保留起点，不包含终点' : '起点可能提前，片尾可能扩出';
       document.getElementById('v2-compress-settings').hidden = mode !== 'compress';
       ['keyframe', 'precise', 'compress'].forEach(m => {
         const btn = document.getElementById(`v2-mode-${m}`);
@@ -5040,6 +5081,7 @@
       });
       const btnExec = document.getElementById('v2-btn-execute');
       if (btnExec) {
+        btnExec.dataset.mode = mode;
         if (mode === 'keyframe') btnExec.innerText = '快速无损剪辑';
         else if (mode === 'precise') btnExec.innerText = '开始精确导出';
         else btnExec.innerText = '智能降码导出';
@@ -5219,6 +5261,36 @@
       const segments = v2GetSegments();
       const keptSegments = segments.filter(s => s.decision === 'keep');
       const files = v2GetOutputFiles();
+      const merge = document.getElementById('v2-merge');
+      merge.hidden = v2State.outputMode !== 'custom';
+      merge.replaceChildren();
+      if (!merge.hidden) {
+        const action = (label, click, disabled = false) => {
+          const button = document.createElement('button');
+          button.className = 'v2-mini-btn';
+          button.textContent = label;
+          button.onclick = click;
+          button.disabled = disabled;
+          merge.append(button);
+        };
+        if (keptSegments.length < 2) merge.textContent = '至少需要 2 个保留片段才可合并';
+        else if (v2State.selection) {
+          merge.textContent = `已选 ${v2State.selection.size} 段`;
+          action('合成一个文件', v2Combine, v2State.selection.size < 2);
+          action('取消选择', () => { v2State.selection = null; v2RenderCards(); });
+        } else {
+          action(files.some(f => f.length > 1) ? '继续合并片段' : '选择合并片段', () => {
+            v2State.selection = new Set();
+            v2RenderCards();
+          });
+        }
+        files.forEach((members, i) => {
+          if (members.length < 2) return;
+          merge.append(`文件 ${i + 1}`);
+          members.forEach(s => action(`第 ${s.index} 段 ×`, () => v2Separate([s.id])));
+          action('全部拆开', () => v2Separate(members.map(s => s.id)));
+        });
+      }
 
       const segCountEl = document.getElementById('v2-segment-count');
       if (segCountEl) segCountEl.innerText = `共 ${segments.length} 个片段`;
@@ -5234,21 +5306,7 @@
         const card = document.createElement('div');
         card.className = `v2-segment-card ${isKeep ? 'is-keep' : 'is-discard'}`;
 
-        let linkBtnHtml = '';
-        if (isKeep) {
-          const kIdx = keptSegments.findIndex(s => s.id === seg.id);
-          if (kIdx >= 0 && kIdx < keptSegments.length - 1) {
-            const nextKept = keptSegments[kIdx + 1];
-            const isLinked = files.some(f => f.some(m => m.id === seg.id) && f.some(m => m.id === nextKept.id));
-            linkBtnHtml = `
-              <button class="v2-btn-link-next ${isLinked ? 'active' : ''}"
-                onclick="event.stopPropagation(); v2ToggleLink('${seg.id}', '${nextKept.id}')"
-                title="${isLinked ? `已与 #${nextKept.index} 连结为同一个输出文件 (点击拆开)` : `点击与下一保留段 #${nextKept.index} 连结为一个输出文件 (自动跳过中间丢弃段)`}">
-                ${isLinked ? `🔗 已连结 #${nextKept.index}` : `🔗 连结 #${nextKept.index}`}
-              </button>
-            `;
-          }
-        }
+        const mergeLabel = idx === 0 ? '移除切点，与下一段连成一段' : '移除切点，与上一段连成一段';
 
         const fileIdx = files.findIndex(f => f.some(m => m.id === seg.id));
         const fileLabel = isKeep && v2State.outputMode === 'custom' ? `[文件 ${fileIdx + 1}] · ` : '';
@@ -5256,12 +5314,16 @@
         card.innerHTML = `
           <div class="v2-card-row-top" onclick="v2Seek(${seg.startMs})">
             <div class="v2-card-left">
+              ${v2State.selection ? `<input type="checkbox" aria-label="选择第 ${seg.index} 段合并" ${isKeep ? '' : 'disabled'} ${v2State.selection.has(seg.id) ? 'checked' : ''} onclick="event.stopPropagation()">` : ''}
               <span class="v2-card-idx" style="color: ${isKeep ? '#3fb950' : '#f85149'};">#${seg.index}</span>
               <span class="v2-card-time">${formatTime(seg.startMs)} → ${formatTime(seg.endMs)}</span>
             </div>
-            <button class="v2-card-toggle ${isKeep ? 'keep' : 'discard'}" onclick="event.stopPropagation(); v2ToggleDecision('${seg.id}')">
-              ${isKeep ? '✔ 保留' : '✖ 丢弃'}
-            </button>
+            <div class="v2-card-bottom-actions">
+              <button class="v2-card-toggle ${isKeep ? 'keep' : 'discard'}" onclick="event.stopPropagation(); v2ToggleDecision('${seg.id}')">
+                ${isKeep ? '✔ 保留' : '✖ 丢弃'}
+              </button>
+              ${segments.length > 1 ? `<button class="v2-card-btn" title="${mergeLabel}" aria-label="${mergeLabel}" onclick="event.stopPropagation(); v2RemoveCut(${Math.max(0, idx - 1)})">→←</button>` : ''}
+            </div>
           </div>
           <div class="v2-card-row-bottom">
             <span>${fileLabel}⏱ ${formatDuration(seg.durationMs)}</span>
@@ -5269,10 +5331,14 @@
               <button class="v2-card-btn" onclick="event.stopPropagation(); v2Seek(${seg.startMs}); if(!v2State.isPlaying) v2TogglePlay();">🔊 试听</button>
               <button class="v2-card-btn" onclick="event.stopPropagation(); v2Nudge(${idx - 1}, -v2State.stepMs)">◀</button>
               <button class="v2-card-btn" onclick="event.stopPropagation(); v2Nudge(${idx - 1}, v2State.stepMs)">▶</button>
-              ${linkBtnHtml}
             </div>
           </div>
         `;
+        card.querySelector('input')?.addEventListener('change', event => {
+          if (event.target.checked) v2State.selection.add(seg.id);
+          else v2State.selection.delete(seg.id);
+          v2RenderCards();
+        });
         container.appendChild(card);
       });
 
