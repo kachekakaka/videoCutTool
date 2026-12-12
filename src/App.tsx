@@ -5,7 +5,7 @@ import { CutterPage, CutterLoadRequest } from './renderer/components/CutterPage'
 import { PlansPage } from './renderer/components/PlansPage';
 import { SettingsPage } from './renderer/components/SettingsPage';
 import { BatchCompressionPage } from './renderer/components/BatchCompressionPage';
-import { PlanRecord } from './shared/types';
+import { PlanRecord, RecoveryChoice, StartupState } from './shared/types';
 import { CheckCircle2, FolderOpen, X } from 'lucide-react';
 import { AppDataProvider, useAppData } from './renderer/AppDataContext';
 
@@ -217,5 +217,40 @@ const AppContent: React.FC = () => {
   );
 };
 
-export const App: React.FC = () => <AppDataProvider><AppContent /></AppDataProvider>;
+export const App: React.FC = () => {
+  const [state, setState] = useState<StartupState>({ status: window.electronAPI ? 'starting' : 'ready' });
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const api = window.electronAPI;
+    if (!api) return;
+    let active = true, changed = false;
+    const unsubscribe = api.onStartupChanged(value => { changed = true; setError(''); setState(value); });
+    void api.getStartupState().then(value => { if (active && !changed) setState(value); })
+      .catch(reason => { if (active && !changed) setError(String(reason)); });
+    return () => { active = false; unsubscribe(); };
+  }, []);
+  if (state.status === 'ready') return <AppDataProvider><AppContent /></AppDataProvider>;
+  const answer = (choice: RecoveryChoice) => {
+    if (state.status === 'recovery') void window.electronAPI!.answerRecovery(state.id, choice)
+      .catch(reason => setError(String(reason)));
+  };
+  return <main className="min-h-screen grid place-items-center bg-[#0c0e14] text-slate-200 p-12">
+    {state.status === 'recovery' ? <section role="alertdialog" aria-labelledby="recovery-title"
+      className="w-full max-w-xl rounded-2xl border border-white/10 bg-[#161b25] p-7 shadow-xl space-y-5 text-sm">
+      <h1 id="recovery-title" className="text-xl font-semibold text-white">所选目录中的配置无法读取</h1>
+      <p className="leading-6">换目录会保留原文件。选择重建后，程序会先备份并核对原文件，再恢复默认的工具路径、裁剪和播放设置。已有方案、队列和媒体索引会保留。</p>
+      <dl className="rounded-lg bg-black/25 p-4 space-y-2 break-all">
+        <dt className="text-slate-400">原配置</dt><dd>{state.file}</dd>
+        <dt className="text-slate-400">重建前备份到</dt><dd>{state.backup}</dd>
+      </dl>
+      <p className="text-amber-200">备份失败或原文件有变化时会停止重建。</p>
+      {error && <p role="alert">{error}</p>}
+      <div className="flex gap-3 items-center">
+        <button className="px-3 py-2 mr-auto text-slate-300 hover:text-white" onClick={() => answer('exit')}>退出</button>
+        <button className="px-4 py-2 rounded-lg border border-white/20 hover:bg-white/10" onClick={() => answer('rebuild')}>备份后重建配置</button>
+        <button autoFocus className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white" onClick={() => answer('change')}>换目录</button>
+      </div>
+    </section> : <p>{error || '正在打开工作目录…'}</p>}
+  </main>;
+};
 export default App;

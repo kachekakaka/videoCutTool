@@ -10,6 +10,7 @@ import { MediaIndexStore } from '../src/main/services/MediaIndexStore';
 import { PlanRecordStore } from '../src/main/services/PlanRecordStore';
 import { ProcessingRuntime } from '../src/main/services/ProcessingRuntime';
 import { ConfigService } from '../src/main/services/ConfigService';
+import { FileAccessRegistry } from '../src/main/services/IpcSecurity';
 import { CacheMaintenanceService } from '../src/main/services/CacheMaintenanceService';
 import { caseDirectory } from './caseDirectory';
 
@@ -29,6 +30,28 @@ async function setup() {
   return { directory, source, identity, indexes, engine, prober, manager, record };
 }
 describe('索引不可用时的方案保存和恢复', () => {
+  it('联接选片使用授权后的真实路径保存，联接改指不能带走已打开的草稿', async () => {
+    const x = await setup(), files = new FileAccessRegistry();
+    const alias = path.join(path.dirname(x.directory), 'alias'), other = path.join(path.dirname(x.directory), 'other');
+    await fs.promises.symlink(x.directory, alias, 'junction');
+    const input = await files.authorize(path.join(alias, 'source.mp4'));
+    const real = await files.check(input);
+    files.checkReveal(real);
+    expect(real).toBe(x.source);
+    const draft = new RetentionDraft(real, 10000);
+    draft.addCut(2300);
+    const record = { ...draft.toRecord({ id: 'alias', title: '目录联接' }), sourceIdentity: await fileIdentityAsync(real) };
+    await fs.promises.mkdir(other);
+    await fs.promises.writeFile(path.join(other, 'source.mp4'), '其他视频');
+    await fs.promises.unlink(alias);
+    await fs.promises.symlink(other, alias, 'junction');
+    await expect(files.check(input)).rejects.toThrow('目标已变更');
+    expect(await files.check(real)).toBe(x.source);
+    const saved = await x.manager.savePlan(record);
+    expect((await x.manager.sourceBinding(saved.id)).record).toMatchObject({ sourcePath: x.source, sourceIdentity: x.identity, cuts: [2300] });
+    await fs.promises.writeFile(real, '替换真实素材');
+    await expect(x.manager.savePlan(saved)).rejects.toThrow('变化');
+  });
   it.each(['plans', 'data'])('工作数据目录名为 %s 时，更新、入队和重启都读取其内部记录', async name => {
     const parent = await caseDirectory(path.resolve('../videoCutTool_tmp/plan-storage-tests'), 'case-');
     const data = path.join(parent, name);

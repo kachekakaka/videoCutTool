@@ -179,8 +179,8 @@ function insertRecoveryPoints(movie: Movie, sizes: Buffer, candidates: Candidate
   return { insertions: { offsets, prefix }, patches };
 }
 
-/** 开片时从前八个同步样本抽查，有异常才继续。实际跳错后的调用始终检查全部同步样本。 */
-export async function readMp4SeekOverlay(file: string, info: SeekMediaInfo | Promise<SeekMediaInfo>, screen = false): Promise<Mp4SeekOverlay | undefined> {
+/** 仅在定位已确认跳错后，由预览工作线程完整检查同步样本。 */
+export async function readMp4SeekOverlay(file: string, info: SeekMediaInfo): Promise<Mp4SeekOverlay | undefined> {
   const f = await fs.promises.open(file, 'r');
   try {
     const movie = await readMovie(f);
@@ -212,7 +212,6 @@ export async function readMp4SeekOverlay(file: string, info: SeekMediaInfo | Pro
       stss.length !== 8 + syncCount * 4 || sizes.length !== 12 + (fixed ? 0 : samples * 4) ||
       runs.length !== 8 + runCount * 12 || chunks.length !== 8 + chunkCount * (wide ? 8 : 4) || runs.readUInt32BE(8) !== 1) return;
     const header = Buffer.alloc(prefix + 64), retained = new Set<number>();
-    let suspect = false;
     const fileSize = (await f.stat()).size;
     let patches: BytesPatch[] = [];
     const absolute = (box: Buffer, at: number) => movie.start + box.byteOffset - movie.data.byteOffset + at;
@@ -233,9 +232,8 @@ export async function readMp4SeekOverlay(file: string, info: SeekMediaInfo | Pro
         const size = fixed || sizes.readUInt32BE(12 + (sample - 1) * 4);
         if (!Number.isSafeInteger(pos + size) || pos + size > fileSize) return;
         if (sync < syncCount && sample === stss.readUInt32BE(8 + sync * 4)) {
-          let cursor = pos, foundSlice = false, inspected = 0;
+          let cursor = pos, foundSlice = false;
           while (cursor + prefix < pos + size) {
-            if (screen && !suspect && ++inspected > 64) return;
             const count = Math.min(header.length, pos + size - cursor);
             const read = isMainThread ? (await f.read(header, 0, count, cursor)).bytesRead : fs.readSync(f.fd, header, 0, count, cursor);
             if (read !== count) return;
@@ -243,8 +241,6 @@ export async function readMp4SeekOverlay(file: string, info: SeekMediaInfo | Pro
             if (!length || cursor + prefix + length > pos + size) return;
             const type = header[prefix] & 31;
             if (type === 1 || type === 5) {
-              if (type === 1) suspect = true;
-              if (screen && !suspect && sync + 1 === Math.min(8, syncCount)) return;
               if (type === 5) retained.add(sample);
               if ((sample === 1 || allowInterior) && type === 1 && !fixed && cursor === pos && length + prefix === size &&
                 entries[0].type === 'avc1') {
@@ -287,7 +283,7 @@ export async function readMp4SeekOverlay(file: string, info: SeekMediaInfo | Pro
       for (const c of candidates) retained.add(c.sample);
     }
     if (!retained.size || (!insertions && !leading && retained.size === syncCount)) return;
-    const points = movieKeyframes(movie.data, await info, retained);
+    const points = movieKeyframes(movie.data, info, retained);
     if (!points?.length) return;
     // 只覆盖原 stss 的数量及有效条目。后面的保留空间不参与解码，箱体大小与所有媒体偏移不变。
     const bytes = Buffer.alloc(4 + retained.size * 4);

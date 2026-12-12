@@ -63,9 +63,10 @@ export function useStreamPlayback(video: React.RefObject<HTMLVideoElement>, file
       }
     })();
     return () => {
+      routeFile.current = '';
       stopped = true; dispose();
       observer.current.busy(false);
     };
   }, [file, active, attempt]);
-  return { controller, route: routeFile.current === file ? route : 'pending', status, retry: () => retry(value => value + 1) };
+  return { controller, route: active && routeFile.current === file ? route : 'pending', status, retry: () => retry(value => value + 1) };
 }

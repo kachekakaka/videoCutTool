@@ -3,6 +3,9 @@
 import { AppConfig, MediaMetadata, PlanRecord, CompressConfig, PreviewSample, PlanChange, PlanListResult, EngineState, ExecutionStatus, PreviewProgress, CompressionFile, CompressionSaveRequest, SelectedVideo, ExecutionCancelResult, ExecutionCancelAllResult } from './shared/types';
 
 export interface ElectronAPI {
+  getStartupState: () => Promise<import('./shared/types').StartupState>;
+  onStartupChanged: (callback: (state: import('./shared/types').StartupState) => void) => () => void;
+  answerRecovery: (id: string, choice: import('./shared/types').RecoveryChoice) => Promise<void>;
   getPathForFile: (file: File) => Promise<string>;
   // 配置
   getConfig: () => Promise<AppConfig>;
@@ -19,11 +22,14 @@ export interface ElectronAPI {
   saveCompressionPlan: (request: CompressionSaveRequest) => Promise<PlanRecord>;
   selectDirectory: (defaultPath?: string) => Promise<string | null>;
   probeMedia: (filePath: string) => Promise<MediaMetadata>;
-  probeBasic: (filePath: string) => Promise<MediaMetadata>;
-  probeKeyframes: (filePath: string, id: string) => Promise<number[]>;
+  probeBasic: (filePath: string, id: string) => Promise<MediaMetadata>;
+  probeKeyframes: (filePath: string, id: string) => Promise<Pick<MediaMetadata, 'filePath' | 'sourceIdentity' | 'keyframes'>>;
   cancelKeyframes: (id: string) => Promise<void>;
-  adjacentFrame: (file: string, time: number, direction: -1 | 1) => Promise<number>;
-  prepareSeekIndex: (file: string) => Promise<{ identity: string; anchors: number[] } | null>;
+  adjacentFrame: (file: string, time: number, direction: -1 | 1, id: string) => Promise<number>;
+  frameBounds: (file: string, time: number, id: string) => Promise<import('./shared/frameConfirmation').FrameBounds>;
+  prepareSeekIndex: (file: string, identity: string, id: string) => Promise<{ identity: string; anchors: number[] } | null>;
+  confirmSeekIndex: (id: string) => Promise<void>;
+  releaseSeek: (id: string) => Promise<void>;
   preparePlayback: (file: string, convert: boolean, id: string) => Promise<{ path?: string; needsConversion?: boolean; timeOffsetMs?: number }>;
   cancelPlayback: (id: string) => Promise<void>;
   releasePlayback: (id: string) => Promise<void>;

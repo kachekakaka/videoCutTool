@@ -3,7 +3,9 @@ import path from 'path';
 import fs from 'fs';
 import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
-import { ConfigService } from '../src/main/services/ConfigService';
+import { randomUUID } from 'node:crypto';
+import { ConfigService, DamagedConfig, RecoveryCanceled } from '../src/main/services/ConfigService';
+import type { RecoveryChoice, StartupState } from '../src/shared/types';
 import { KeyframeProber } from '../src/main/services/KeyframeProber';
 import { MediaCuttingEngine } from '../src/main/services/MediaCuttingEngine';
 import { PlanManager } from '../src/main/services/PlanManager';
@@ -14,9 +16,10 @@ import { PlaybackPreviewService } from '../src/main/services/PlaybackPreviewServ
 import { StreamPlaybackSessionService } from '../src/main/services/StreamPlaybackSessionService';
 import { CacheMaintenanceService, externalTemporaryDirectory as getExternalTmpDir } from '../src/main/services/CacheMaintenanceService';
 import { MediaLimiter, stopMediaProcesses, clearProbeCache, resolveTool, abortError, fileIdentityAsync, probeFile } from '../src/main/services/MediaTools';
-import { previewExtraBytes, readMp4SeekOverlay, readMp4SeekRange, type Mp4SeekOverlay } from '../src/main/services/Mp4Index';
+import { previewExtraBytes, readMp4SeekRange, type Mp4SeekOverlay } from '../src/main/services/Mp4Index';
+import { Mp4PreviewRequests } from '../src/main/services/Mp4PreviewRequests';
 import { readSavedSeekIndex, writeSavedSeekIndex } from '../src/main/services/Mp4SeekCache';
-import { screenMp4 } from './screenMp4';
+import { buildSeekOverlay } from './screenMp4';
 import { inspectRepairSource, repairToMp4 } from '../src/main/services/TimelineRepairService';
 import { ProcessingRuntime } from '../src/main/services/ProcessingRuntime';
 import { TimelineRepairProgress, TimelineRepairResult } from '../src/shared/timelineRepair';
@@ -91,6 +94,14 @@ let releaseDataDirectory: (() => Promise<void>) | undefined;
 let maintenanceStartup: Promise<void> | undefined;
 
 let mainWindow: BrowserWindow | null = null;
+let startupState: StartupState = { status: 'starting' };
+let answerRecovery: ((choice: RecoveryChoice) => void) | undefined;
+function setStartupState(state: StartupState) {
+  startupState = state;
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed() && !mainWindow.webContents.isCrashed()) {
+    mainWindow.webContents.send('startup:changed', state);
+  }
+}
 const files = new FileAccessRegistry();
 const scanRequests = new Map<string, { controller: AbortController; promise: Promise<unknown> }>();
 const repairRequests = new Map<string, { owner: number; controller: AbortController; promise: Promise<TimelineRepairResult> }>();
@@ -129,6 +140,7 @@ function handle(channel: string, work: (event: IpcMainInvokeEvent, ...args: any[
     const frame = event.senderFrame;
     if (!mainWindow || event.sender !== mainWindow.webContents || frame !== event.sender.mainFrame) throw new Error('拒绝非可信窗口请求');
     if (!isTrustedPage(frame.url) || quitting) throw new Error('请求来源无效或应用正在关闭');
+    if (startupState.status !== 'ready' && !channel.startsWith('startup:')) throw new Error('工作目录尚未就绪');
     const count = ipcActive.get(channel) ?? 0;
     if (count >= 32 || args.length > (channel === 'config:resolveOutputPath' ? 7 : 6)) throw new Error('请求过于频繁，请稍后重试');
     ipcActive.set(channel, count + 1);
@@ -142,7 +154,7 @@ function handle(channel: string, work: (event: IpcMainInvokeEvent, ...args: any[
       if (['media:openStream', 'media:openStreamPreparation', 'media:repairTimeline'].includes(channel) && generation !== (windowPages.get(event.sender)?.generation ?? 0)) throw new Error('播放窗口已失效');
       return page ? work(event, page, ...args) : work(event, ...args);
     })();
-    if (/^(plan:|engine:|config:save$|compress:savePlan$|media:(probeBasic|prepareSeekIndex)$)/.test(channel)) ipcWrites.add(task);
+    if (/^(plan:|engine:|config:save$|compress:savePlan$|media:(probeBasic|prepareSeekIndex|confirmSeekIndex|frameBounds|adjacentFrame)$)/.test(channel)) ipcWrites.add(task);
     try { return await task; }
     finally {
       ipcWrites.delete(task);
@@ -224,6 +236,7 @@ function createWindow() {
   windowPages.set(contents, page);
   const releaseWindowCaches = () => {
     const ownerPrefix = `${owner}:${page.generation}:`;
+    previewRequests.releaseOwner(ownerPrefix);
     page.acceptingPreviews = false;
     page.generation++;
     void previewService?.releaseOwner(ownerPrefix); void playbackService?.releaseOwner(ownerPrefix); streamPlayback?.closeOwner(owner);
@@ -235,6 +248,7 @@ function createWindow() {
     page.acceptingPreviews = !frame.isDestroyed() && isTrustedPage(frame.url);
   };
   contents.on('render-process-gone', releaseWindowCaches);
+  contents.on('render-process-gone', () => { if (!quitting && startupState.status !== 'ready') app.quit(); });
   contents.on('destroyed', releaseWindowCaches);
   contents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => { if (isMainFrame && !isInPlace) releaseWindowCaches(); });
   contents.on('did-navigate', acceptPreviews);
@@ -242,10 +256,11 @@ function createWindow() {
   contents.on('did-stop-loading', () => { if (!contents.isDestroyed() && !contents.isLoadingMainFrame()) acceptPreviews(); });
 
   mainWindow.on('closed', () => {
+    mainWindow = null;
+    answerRecovery?.('exit');
     files.clear();
     scanRequests.forEach(request => request.controller.abort());
     compressionChecks.forEach(controller => controller.abort());
-    mainWindow = null;
   });
   mainWindow.on('close', (event) => {
     if (!quitting && repairRequests.size) {
@@ -319,41 +334,56 @@ handle('config:resolveOutputPath', async (_event, videoPath: string, outputCount
 });
 
 handle('media:registerDroppedFile', async (_event, file: string) => files.authorize(file));
-handle('media:probe', async (_event, filePath: string) => { await files.check(filePath); return prober.probe(filePath); });
-let openingMp4: AbortController | undefined;
-handle('media:probeBasic', async (_event, input: string) => {
-  const file = await files.check(input);
-  openingMp4?.abort();
-  if (!/\.mp4$/i.test(file)) return prober.probeBasic(file);
-  const controller = openingMp4 = new AbortController();
-  try {
-    const identity = await fileIdentityAsync(file);
-    const basic = prober.probeBasic(file, controller.signal);
-    const [metadata, index] = await Promise.all([basic, openingPreviewIndex(file, identity, basic, controller.signal)]);
-    if (controller.signal.aborted) throw abortError();
-    if (metadata.sourceIdentity !== identity || await fileIdentityAsync(file) !== identity) throw new Error('素材已变化，请重新打开');
+handle('media:probe', async (_event, filePath: string) => prober.probe(await files.check(filePath)));
+const previewRequests = new Mp4PreviewRequests();
+function withPreviewRequest<T>(page: PreviewContext, input: string, id: string,
+  run: (file: string, signal: AbortSignal, key: string) => Promise<T>) {
+  requestId(id);
+  const key = page.key(id);
+  checkCanceled(`preview:${key}`);
+  return previewRequests.run(key, async signal => {
+    const file = await files.check(input);
+    page.check();
+    if (signal.aborted) throw abortError();
+    return run(file, signal, key);
+  });
+}
+function releaseRequest(page: PreviewContext, id: string) {
+  requestId(id);
+  const key = page.key(id);
+  markCanceled(`preview:${key}`);
+  previewRequests.release(key);
+}
+handlePreview('media:probeBasic', (_event, page, input: string, id: string) =>
+  withPreviewRequest(page, input, id, async (file, signal) => {
+    const metadata = await prober.probeBasic(file, signal);
+    const identity = metadata.sourceIdentity;
+    if (!identity || !/\.mp4$/i.test(file)) return metadata;
+    const index = previewRequests.read(identity) ?? await readPreviewIndex(file, identity);
+    if (signal.aborted) throw abortError();
+    if (await fileIdentityAsync(file) !== identity) throw new Error('素材已变化，请重新打开');
+    if (index) previewRequests.remember(identity, index);
     if (index) metadata.previewSeekIndex = { identity, anchors: index.anchors };
     return metadata;
-  } finally {
-    controller.abort();
-    if (openingMp4 === controller) openingMp4 = undefined;
-  }
-});
+  }));
 handle('media:probeKeyframes', async (event, filePath: string, id: string) => {
   requestId(id); const key = `${event.sender.id}:${id}`;
   if (scanRequests.has(key)) return scanRequests.get(key)!.promise;
   const controller = new AbortController();
-  const promise = (async () => { await files.check(filePath); checkCanceled(`scan:${key}`); return prober.probeKeyframes(filePath, controller.signal); })().finally(() => scanRequests.delete(key));
+  const promise = (async () => {
+    const file = await files.check(filePath);
+    checkCanceled(`scan:${key}`);
+    const metadata = await prober.probe(file, controller.signal);
+    return { filePath: metadata.filePath, sourceIdentity: metadata.sourceIdentity, keyframes: metadata.keyframes };
+  })().finally(() => scanRequests.delete(key));
   scanRequests.set(key, { controller, promise }); return promise;
 });
 handle('media:cancelKeyframes', async (event, id: string) => { requestId(id); const key = `${event.sender.id}:${id}`; markCanceled(`scan:${key}`); scanRequests.get(key)?.controller.abort(); });
-handle('media:adjacentFrame', async (_event, file: string, time: number, direction: -1 | 1) => { await files.check(file); return prober.adjacentFrame(file, time, direction); });
-const previewIndexes = new Map<string, Promise<Mp4SeekOverlay | undefined>>();
+handlePreview('media:adjacentFrame', (_event, page, input: string, time: number, direction: -1 | 1, id: string) =>
+  withPreviewRequest(page, input, id, (file, signal) => prober.adjacentFrame(file, time, direction, signal)));
+handlePreview('media:frameBounds', (_event, page, input: string, time: number, id: string) =>
+  withPreviewRequest(page, input, id, (file, signal) => prober.frameBounds(file, time, signal)));
 const previewIndexWrites = new Map<string, Promise<void>>();
-function rememberPreviewIndex(identity: string, job: Promise<Mp4SeekOverlay | undefined>) {
-  if (previewIndexes.size >= 4 && !previewIndexes.has(identity)) previewIndexes.delete(previewIndexes.keys().next().value!);
-  previewIndexes.set(identity, job);
-}
 async function indexDirectory(file: string, identity: string) {
   const record = await prober.store.find(file);
   return record?.identity === identity && record.kind === 'frames' && record.usable
@@ -362,34 +392,6 @@ async function indexDirectory(file: string, identity: string) {
 async function readPreviewIndex(file: string, identity: string) {
   const directory = await indexDirectory(file, identity);
   if (directory) return readSavedSeekIndex(directory, identity, (await fs.promises.stat(file)).size);
-}
-async function openingPreviewIndex(file: string, identity: string, basic: ReturnType<KeyframeProber['probeBasic']>, signal: AbortSignal) {
-  const existing = previewIndexes.get(identity);
-  if (existing) return existing;
-  const directory = await indexDirectory(file, identity);
-  let index = directory ? await readSavedSeekIndex(directory, identity, (await fs.promises.stat(file)).size) : undefined;
-  if (signal.aborted) throw abortError();
-  // 仅对已知用过校正的素材，在重新打开时建立新版索引。
-  if (!index && directory && await fs.promises.access(path.join(directory, 'preview-seek-v1.bin')).then(() => true, () => false))
-    return previewIndex(file, identity);
-  if (!index) {
-    const workerPath = path.join(app.isPackaged ? app.getAppPath() + '.unpacked' : app.getAppPath(), 'dist-electron', 'mp4-seek-worker.cjs');
-    try {
-      const getInfo = () => basic.then(meta => {
-        if (meta.sourceIdentity !== identity || !meta.timeOrigin || !meta.streams) throw new Error('起播抽查缺少有效素材信息');
-        return { durationMs: meta.durationMs, origin: meta.timeOrigin, streams: meta.streams };
-      });
-      index = await screenMp4(workerPath, file, getInfo, signal);
-    } catch (error) {
-      if (signal.aborted) throw abortError();
-      console.warn('开片抽查未完成，定位时继续确认实际画面', error);
-      return;
-    }
-    if (signal.aborted) throw abortError();
-    if (index) savePreviewIndexInBackground(file, identity, index);
-  }
-  if (index && !previewIndexes.has(identity)) rememberPreviewIndex(identity, Promise.resolve(index));
-  return index;
 }
 function savePreviewIndexInBackground(file: string, identity: string, index: Mp4SeekOverlay) {
   if (quitting || previewIndexWrites.has(identity)) return;
@@ -406,29 +408,27 @@ function savePreviewIndexInBackground(file: string, identity: string, index: Mp4
     .finally(() => previewIndexWrites.delete(identity));
   previewIndexWrites.set(identity, write);
 }
-async function previewIndex(file: string, identity: string) {
-  let job = previewIndexes.get(identity);
-  if (!job) {
-    job = (async () => {
-      const saved = await readPreviewIndex(file, identity);
-      if (saved) return saved;
-      const info = await probeFile(file, resolveTool('ffprobe', configService.getConfig().ffprobePath));
-      const index = await readMp4SeekOverlay(file, info);
-      if (await fileIdentityAsync(file) !== identity) throw new Error('素材已变化，请重新打开');
-      if (index) savePreviewIndexInBackground(file, identity, index);
-      return index;
-    })();
-    rememberPreviewIndex(identity, job);
-    job.catch(() => { if (previewIndexes.get(identity) === job) previewIndexes.delete(identity); });
-  }
-  return job;
-}
-handle('media:prepareSeekIndex', async (_event, input: string) => {
-  const file = await files.check(input);
-  const identity = await fileIdentityAsync(file);
-  const index = await previewIndex(file, identity);
-  return index ? { identity, anchors: index.anchors } : null;
+handlePreview('media:prepareSeekIndex', (_event, page, input: string, identity: string, id: string) =>
+  withPreviewRequest(page, input, id, async (file, signal, key) => {
+    if (!/\.mp4$/i.test(file) || await fileIdentityAsync(file) !== identity) throw new Error('素材已变化，请重新打开');
+    const info = await probeFile(file, resolveTool('ffprobe', configService.getConfig().ffprobePath), signal);
+    const worker = path.join(app.isPackaged ? app.getAppPath() + '.unpacked' : app.getAppPath(), 'dist-electron', 'mp4-seek-worker.cjs');
+    const index = await buildSeekOverlay(worker, file, info, signal);
+    if (!index) return null;
+    if (await fileIdentityAsync(file) !== identity) throw new Error('素材已变化，请重新打开');
+    page.check();
+    previewRequests.stage(key, file, identity, index);
+    return { identity, anchors: index.anchors };
+  }));
+handlePreview('media:confirmSeekIndex', async (_event, page, id: string) => {
+  requestId(id);
+  const trial = await previewRequests.confirm(page.key(id), async (file, identity) => {
+    if (await fileIdentityAsync(await files.check(file)) !== identity) throw new Error('素材已变化，请重新打开');
+    page.check();
+  });
+  savePreviewIndexInBackground(trial.file, trial.identity, trial.index);
 });
+handlePreview('media:releaseSeek', (_event, page, id: string) => releaseRequest(page, id), true);
 handlePreview('media:preparePlayback', async (event, page, file: string, convert: boolean, id: string) => {
   requestId(id); if (typeof convert !== 'boolean') throw new Error('播放选项无效'); await files.check(file);
   page.check();
@@ -448,7 +448,7 @@ async function openStreamSession(event: IpcMainInvokeEvent, file: string, id: st
   requestId(id);
   const frame = event.senderFrame;
   const generation = windowPages.get(event.sender)?.generation ?? 0;
-  await files.check(file);
+  file = await files.check(file);
   // 文件检查期间窗口可能已经崩溃或换页；此时 closeOwner 尚无会话可释放。
   // 必须在取得索引引用前拒绝迟到请求，不能在退出事件之后重新创建会话。
   if (generation !== (windowPages.get(event.sender)?.generation ?? 0) || !frame || frame.isDestroyed() || event.sender.isDestroyed() || event.sender.isCrashed() || event.sender.mainFrame !== frame) throw new Error('播放窗口已失效');
@@ -457,14 +457,17 @@ async function openStreamSession(event: IpcMainInvokeEvent, file: string, id: st
 }
 handle('media:openStream', (event, file: string, id: string) => openStreamSession(event, file, id, false));
 handle('media:openStreamPreparation', (event, file: string, id: string) => {
-  openingMp4?.abort();
   return openStreamSession(event, file, id, true);
 });
 handle('media:streamPreparation', async (event, id: string) => { requestId(id); return streamPlayback.preparation(event.sender.id, id); });
 handle('media:streamStatus', async (event, id: string) => { requestId(id); return streamPlayback.status(event.sender.id, id); });
 handle('media:streamProgress', async (event, id: string) => { requestId(id); return streamPlayback.progress(event.sender.id, id); });
 handle('media:streamFrame', async (event, id: string, time: number, direction: -1 | 0 | 1) => { requestId(id); return streamPlayback.frame(event.sender.id, id, time, direction); });
-handle('media:closeStream', async (event, id: string) => { requestId(id); markCanceled(`stream:${event.sender.id}:${id}`); streamPlayback.close(event.sender.id, id); });
+handlePreview('media:closeStream', (event, page, id: string) => {
+  releaseRequest(page, id);
+  markCanceled(`stream:${event.sender.id}:${id}`);
+  streamPlayback.close(event.sender.id, id);
+}, true);
 
 handle('media:repairTimeline', (event, file: string, id: string) => {
   requestId(id);
@@ -648,37 +651,64 @@ handle('dialog:selectDirectory', async (_event, defaultPath?: string) => {
   }
 });
 
-const startup = app.whenReady().then(async () => {
-  // 1. 获取物理宿主目录
-  const exeDir = hostDir;
+handle('startup:state', () => startupState);
+handle('startup:answer', (_event, id: string, choice: RecoveryChoice) => {
+  if (startupState.status !== 'recovery' || id !== startupState.id || !answerRecovery ||
+      !['change', 'rebuild', 'exit'].includes(choice)) throw new Error('本次选择已结束');
+  answerRecovery(choice);
+});
 
-  // 2. 探测同级目录是否已配置有效数据目录
-  const resolution = ConfigService.resolveDataDirectory(exeDir);
-  let effectiveDataDir = resolution.dataDir;
+async function confirmRecovery(problem: DamagedConfig) {
+  if (quitting) return false;
+  if (!mainWindow) createWindow();
+  const choice = await new Promise<RecoveryChoice>(resolve => {
+    answerRecovery = value => {
+      answerRecovery = undefined;
+      resolve(value);
+      if (value !== 'exit') setStartupState({ status: 'starting' });
+    };
+    setStartupState({ status: 'recovery', id: randomUUID(), file: problem.file, backup: problem.backup });
+  });
+  if (choice === 'exit' && !quitting) app.quit();
+  return choice === 'rebuild' && !quitting;
+}
 
-  if (!effectiveDataDir) {
-    const result = await dialog.showOpenDialog({
-      title: '请选择 VideoCutTool 工作数据存储目录（存放配置与剪辑方案）',
-      message: '请选择一个用于保存配置与剪辑方案（plans/）的文件夹：',
-      buttonLabel: '选择此目录',
-      properties: ['openDirectory', 'createDirectory', 'dontAddToRecent'],
-    });
-
-    if (result.canceled || result.filePaths.length === 0) {
-      dialog.showErrorBox(
-        '初始化未完成',
-        '必须指定一个工作数据目录以保存您的配置与方案记录。程序将安全退出。'
-      );
-      app.quit();
-      return;
+async function openWorkspace(exeDir: string) {
+  let directory: string | null = null;
+  try { directory = ConfigService.resolveDataDirectory(exeDir).dataDir; }
+  catch (error) { dialog.showErrorBox('无法读取工作目录绑定，请重新选择', String(error)); }
+  let selected = false;
+  while (!quitting) {
+    if (!directory) {
+      const result = await dialog.showOpenDialog({
+        title: '请选择 VideoCutTool 工作数据存储目录（存放配置与剪辑方案）',
+        buttonLabel: '选择此目录',
+        properties: ['openDirectory', 'createDirectory', 'dontAddToRecent'],
+      });
+      if (quitting || result.canceled || !result.filePaths.length) return;
+      directory = result.filePaths[0];
+      selected = true;
     }
-
-    effectiveDataDir = result.filePaths[0];
+    try {
+      return await ConfigService.openDesktopDirectory(exeDir, directory, selected, confirmRecovery, () => {
+        if (quitting) throw new RecoveryCanceled();
+      });
+    } catch (error) {
+      if (!quitting && !(error instanceof RecoveryCanceled)) {
+        dialog.showErrorBox('无法打开工作目录', `${error instanceof Error ? error.message : String(error)}\n请选择其他目录，或重新选择该目录检查配置。`);
+      }
+      directory = null;
+    }
   }
-  if (quitting) return;
-  const opened = await ConfigService.openDesktopDirectory(exeDir, effectiveDataDir, !resolution.dataDir);
+}
+
+const startup = app.whenReady().then(async () => {
+  const exeDir = hostDir;
+  const opened = await openWorkspace(exeDir);
+  if (!opened) { if (!quitting) app.quit(); return; }
   releaseDataDirectory = opened.close;
   if (quitting) return;
+  if (opened.bindingError) dialog.showErrorBox('工作目录绑定失败', opened.bindingError);
   configService = opened.config;
 
   const currentConfig = configService.getConfig();
@@ -736,7 +766,12 @@ const startup = app.whenReady().then(async () => {
       const stat = await fs.promises.stat(filePath);
       const identity = parsed.searchParams.get('seekIndex');
       if (identity && identity !== await fileIdentityAsync(filePath)) return new Response('素材已变化', { status: 409 });
-      const overlay = identity ? await previewIndex(filePath, identity) : undefined;
+      const trial = parsed.searchParams.get('trial');
+      const contents = mainWindow?.webContents;
+      const page = contents && windowPages.get(contents);
+      if (trial && (!identity || !contents || !page?.acceptingPreviews)) return new Response(null, { status: 403 });
+      const key = trial ? `${contents!.id}:${page!.generation}:${trial}` : undefined;
+      const overlay = identity ? previewRequests.read(identity, key) : undefined;
       if (identity && !overlay) return new Response('预览索引不可用', { status: 409 });
       const totalSize = stat.size + (overlay ? previewExtraBytes(overlay) : 0);
       const readRange = async (start: number, end: number) => {
@@ -798,7 +833,8 @@ const startup = app.whenReady().then(async () => {
     }
   });
 
-  createWindow();
+  setStartupState({ status: 'ready' });
+  if (!mainWindow) createWindow();
   maintenanceStartup = maintenance.discover().then(async () => {
     rememberPlanOutputs(await planManager.listPlans());
     if (!quitting) maintenance.start();
@@ -823,7 +859,8 @@ let quitting = false;
 app.on('before-quit', event => {
   if (quitting) return;
   event.preventDefault(); quitting = true;
-  openingMp4?.abort();
+  answerRecovery?.('exit');
+  previewRequests.releaseOwner('');
   void (async () => {
     await startup;
     scanRequests.forEach(request => request.controller.abort());

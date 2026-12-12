@@ -1,6 +1,7 @@
 import { useRef, useEffect, useLayoutEffect, useState, forwardRef, useImperativeHandle } from 'react';
 import { useStreamPlayback } from '../media/useStreamPlayback';
 import { DEFAULT_APP_CONFIG, type MediaMetadata } from '../../shared/types';
+import { frameEpsilon, frameMatches } from '../../shared/frameConfirmation';
 
 export interface VideoPlayerRef {
   scrubTo: (timeMs: number) => void;
@@ -9,6 +10,7 @@ export interface VideoPlayerRef {
   getCurrentTimeMs: () => number; getIsPlaying: () => boolean; isNavigating: () => boolean;
 }
 interface VideoPlayerProps {
+  sourceIdentity?: string;
   savedSeekIndex?: MediaMetadata['previewSeekIndex'];
   onStreamOpenSettled?: () => void;
   playbackRate?: number;
@@ -23,24 +25,18 @@ interface VideoPlayerProps {
 export { formatTimecode, parseTimecodeToMs } from '../../shared/timeUtils';
 
 export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
-  videoPath, savedSeekIndex, durationMs, fps = 30, timeOriginMs = 0, playbackRate = 1, volume = DEFAULT_APP_CONFIG.playbackVolume, muted = true, isActive = true, shortcutsEnabled = true, videoWidth, videoHeight, displayAspectRatio, children, onTimeUpdate, onPlayStateChange, onInsertCut, aspectRatioMode = 'auto', auditionRange, onAuditionEnd, onStreamOpenSettled,
+  videoPath, sourceIdentity, savedSeekIndex, durationMs, fps = 30, timeOriginMs = 0, playbackRate = 1, volume = DEFAULT_APP_CONFIG.playbackVolume, muted = true, isActive = true, shortcutsEnabled = true, videoWidth, videoHeight, displayAspectRatio, children, onTimeUpdate, onPlayStateChange, onInsertCut, aspectRatioMode = 'auto', auditionRange, onAuditionEnd, onStreamOpenSettled,
 }, ref) => {
   const videoRef = useRef<HTMLVideoElement | null>(null), position = useRef(0), navigationEpoch = useRef(0), navigation = useRef(Promise.resolve());
   const presented = useRef<{ ms: number; at: number } | null>(null), navigating = useRef(false), wantsPlayback = useRef(false), callbacks = useRef({ onTimeUpdate, auditionRange, onAuditionEnd });
   type SeekIndex = NonNullable<Awaited<ReturnType<NonNullable<Window['electronAPI']>['prepareSeekIndex']>>>;
-  const indexJob = useRef<Promise<SeekIndex | null> | null>(null);
-  const activeIndex = useRef<SeekIndex | null>(null);
-  const scrub = useRef<{ target: number; last: number; running: boolean } | null>(null);
+  const activeIndex = useRef<(SeekIndex & { trial?: string }) | null>(null);
+  const pendingSeek = useRef<{ id: string; trial: boolean; used: boolean; stepping: boolean } | null>(null);
+  const stopFrames = useRef<(() => void) | null>(null);
+  const scrub = useRef<number | null>(null);
   // 点击位置和刚显示的帧是两件事。暂停连按步进时持续从最后一次意图累加。
   const requestedMs = useRef<number | null>(null);
-  type SeekRequest = { target: number; finish: (ok: boolean) => void };
-  const clickQueue = useRef<{ latest: SeekRequest } | null>(null);
-  const discardClicks = () => {
-    clickQueue.current?.latest.finish(false);
-    if (clickQueue.current) navigationEpoch.current++;
-    clickQueue.current = null;
-    requestedMs.current = null;
-  };
+  const release = (id: string) => { void window.electronAPI?.releaseSeek(id).catch(() => {}); };
   const unconfirmed = useRef(false);
   callbacks.current = { onTimeUpdate, auditionRange, onAuditionEnd };
   const viewport = useRef<HTMLDivElement | null>(null);
@@ -64,10 +60,13 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
   const playbackPath = currentPreview?.path || videoPath, offset = currentPreview?.offset ?? timeOriginMs;
   const initialIndex = currentPreview ? undefined : savedSeekIndex;
   useLayoutEffect(() => {
-    discardClicks();
-    indexJob.current = null; activeIndex.current = initialIndex ?? null;
-    scrub.current = null; presented.current = null; unconfirmed.current = false;
-  }, [playbackPath, initialIndex]);
+    activeIndex.current = initialIndex ?? null;
+    requestedMs.current = null; scrub.current = null; presented.current = null;
+    return () => {
+      if (activeIndex.current?.trial) release(activeIndex.current.trial);
+      activeIndex.current = null;
+    };
+  }, [playbackPath, initialIndex, sourceIdentity]);
   const stream = useStreamPlayback(videoRef, videoPath, isActive, {
     openSettled: onStreamOpenSettled,
     current: () => position.current,
@@ -97,13 +96,18 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
     if (video) { video.volume = volume / 100; video.muted = muted; }
   };
   useLayoutEffect(applyAudio, [volume, muted, playbackPath]);
-  useEffect(() => {
-    const video = videoRef.current; if (!video || stream.route !== 'native') return;
+  // 绑定和重绑都以已确认的索引为准。新源单独订阅帧回调，迟到的旧回调不能确认新源。
+  const bindNative = (index = activeIndex.current) => {
+    const video = videoRef.current; if (!video) return;
+    stopFrames.current?.();
+    presented.current = null;
+    const address = /^(https?:|media:)/.test(playbackPath) ? playbackPath : `media://video?path=${encodeURIComponent(playbackPath)}`;
+    video.src = address + (index ? '&seekIndex=' + encodeURIComponent(index.identity) : '') + (index?.trial ? '&trial=' + encodeURIComponent(index.trial) : '');
     let id = 0, stopped = false, announcedAt = 0;
     const frame = (at: number, data: VideoFrameCallbackMetadata) => {
       if (stopped) return;
       presented.current = { ms: data.mediaTime * 1000, at };
-      if (!navigating.current && !unconfirmed.current && !clickQueue.current) {
+      if (!navigating.current && !unconfirmed.current && !pendingSeek.current) {
         position.current = Math.max(0, data.mediaTime * 1000 - offset);
         if (!video.paused) requestedMs.current = null;
         if (video.paused || at - announcedAt >= 100) { callbacks.current.onTimeUpdate(position.current); announcedAt = at; }
@@ -113,15 +117,27 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
       id = video.requestVideoFrameCallback(frame);
     };
     id = video.requestVideoFrameCallback(frame);
-    return () => { stopped = true; video.cancelVideoFrameCallback(id); };
-  }, [playbackPath, offset, stream.route]);
-  const current = () => position.current;
-  const seekConfirmed = async (ms: number, epoch: number, expected?: number): Promise<boolean> => {
-    const video = videoRef.current; if (!video) return false;
-    const target = Math.max(0, Math.min(durationMs, ms));
-    const valid = () => epoch === navigationEpoch.current && video === videoRef.current;
+    stopFrames.current = () => { stopped = true; video.cancelVideoFrameCallback(id); };
+  };
+  const cancelSeek = (restore = true) => {
+    const job = pendingSeek.current;
+    pendingSeek.current = null;
+    if (job?.used) release(job.id);
+    if (restore && job?.trial) bindNative();
+  };
+  const beginSeek = (stepping = false): NonNullable<typeof pendingSeek.current> => {
+    cancelSeek();
     navigating.current = true;
     unconfirmed.current = true;
+    return pendingSeek.current = { id: crypto.randomUUID(), trial: false, used: false, stepping };
+  };
+  const current = () => position.current;
+  const seekConfirmed = async (ms: number, epoch: number, expected?: number, job = beginSeek()): Promise<boolean> => {
+    const video = videoRef.current; if (!video) return false;
+    const target = Math.max(0, Math.min(durationMs, ms));
+    const valid = () => epoch === navigationEpoch.current && video === videoRef.current && job === pendingSeek.current;
+    const api = window.electronAPI;
+    let candidate: SeekIndex | null = null;
     try {
       while (valid()) {
         const start = performance.now();
@@ -133,43 +149,41 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
           if (!valid()) return false;
         }
         const previous = presented.current;
-        const sameFrame = previous && !video.seeking && (Math.abs(previous.ms - offset - (expected ?? target)) < 0.01 ||
-          Math.abs(video.currentTime * 1000 - offset - target) < 0.01);
+        const sameFrame = !candidate && previous && !video.seeking && (Math.abs(previous.ms - offset - (expected ?? target)) < frameEpsilon ||
+          Math.abs(video.currentTime * 1000 - offset - target) < frameEpsilon);
         if (!sameFrame) video.currentTime = Math.max(0, (target + offset + 0.001) / 1000);
         while (valid()) {
           const shown = presented.current;
           if (!video.seeking && shown && (sameFrame || shown !== previous)) {
             const time = Math.max(0, shown.ms - offset);
-            const difference = target - time;
-            let matches = expected !== undefined ? Math.abs(time - expected) < 0.01 : difference >= -0.01;
-            // 音轨先起播时，片头可能还没有视频帧，允许此处显示真正的首帧。
-            if (!matches && expected === undefined && target === 0 && window.electronAPI) {
-              matches = Math.abs(await window.electronAPI.adjacentFrame(videoPath, time, -1) - time) < 0.01;
+            let matches = frameMatches(target, time, expected);
+            if (matches === undefined && api) {
+              job.used = true;
+              const bounds = await api.frameBounds(videoPath, time, job.id);
               if (!valid()) return false;
+              if (presented.current !== shown) continue;
+              matches = frameMatches(target, time, expected, bounds);
             }
-            // 长展示帧和片尾可能离目标较远，按下一帧的真实时间确认，不用平均帧率猜帧号。
-            if (matches && window.electronAPI && expected === undefined && difference > Math.max(60, 1500 / fps)) {
-              const next = await window.electronAPI.adjacentFrame(videoPath, time, 1);
-              if (!valid()) return false;
-              matches = next === time || next > target;
-            }
+            if (matches === undefined) throw new Error('无法确认展示帧区间，请重新定位');
             if (matches) {
+              if (candidate) {
+                await api!.confirmSeekIndex(job.id);
+                if (!valid()) return false;
+                activeIndex.current = { ...candidate, trial: job.id };
+              }
+              pendingSeek.current = null;
               position.current = time; unconfirmed.current = false;
               callbacks.current.onTimeUpdate(time); return true;
             }
             // seeked 可能先于新画面抵达。给对应的画面回调一个机会，避免把前一次点击的画面报错。
             if (performance.now() - start < 100) { await new Promise(resolve => setTimeout(resolve, 10)); continue; }
-            if (activeIndex.current || !window.electronAPI || !/\.mp4$/i.test(playbackPath)) throw new Error('显示画面与定位不符，请重新定位');
-            indexJob.current ??= window.electronAPI.prepareSeekIndex(playbackPath).catch(reason => {
-              if (valid()) indexJob.current = null;
-              throw reason;
-            });
-            const index = await indexJob.current;
+            if (activeIndex.current || candidate || !api || !sourceIdentity || currentPreview || !/\.mp4$/i.test(playbackPath)) throw new Error('显示画面与定位不符，请重新定位');
+            job.used = true;
+            candidate = await api.prepareSeekIndex(playbackPath, sourceIdentity, job.id);
             if (!valid()) return false;
-            if (!index) throw new Error('当前画面无法确认，请重新定位');
-            activeIndex.current = index;
-            presented.current = null;
-            video.src = 'media://video?path=' + encodeURIComponent(playbackPath) + '&seekIndex=' + encodeURIComponent(index.identity);
+            if (!candidate) throw new Error('当前画面无法确认，请重新定位');
+            job.trial = true;
+            bindNative({ ...candidate, trial: job.id });
             break;
           }
           if (performance.now() - start > 5000) throw new Error('定位超时，尚未确认目标画面，请重试');
@@ -177,7 +191,10 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
         }
       }
       return false;
-    } finally { if (valid()) navigating.current = false; }
+    } finally {
+      if (valid()) cancelSeek();
+      if (epoch === navigationEpoch.current) navigating.current = false;
+    }
   };
   const seek = (ms: number) => {
     scrub.current = null;
@@ -189,60 +206,39 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
       return stream.controller.current?.seek(target).catch(error => { if (navigationEpoch.current === epoch) { wantsPlayback.current = false; setNavigationError(String(error)); } return false; }) ?? Promise.resolve(false);
     }
     setNavigationError(''); videoRef.current?.pause();
-    return new Promise<boolean>(finish => {
-      const request = { target, finish };
-      if (clickQueue.current) {
-        clickQueue.current.latest.finish(false);
-        clickQueue.current.latest = request;
-        return;
-      }
-      const queue = clickQueue.current = { latest: request };
-      const epoch = ++navigationEpoch.current;
-      void (async () => {
-        while (clickQueue.current === queue) {
-          const next = queue.latest;
-          let ok = false;
-          try { ok = await seekConfirmed(next.target, epoch); }
-          catch (error) {
-            if (epoch === navigationEpoch.current && queue.latest === next) setNavigationError(String(error));
-          }
-          if (clickQueue.current !== queue) return;
-          if (queue.latest !== next) continue;
-          clickQueue.current = null;
-          if (ok && wantsPlayback.current) void videoRef.current?.play().catch(error => setError(String(error)));
-          next.finish(ok);
-        }
-      })();
+    const epoch = ++navigationEpoch.current;
+    return seekConfirmed(target, epoch).then(ok => {
+      if (epoch !== navigationEpoch.current) return false;
+      if (ok && wantsPlayback.current) void videoRef.current?.play().catch(error => setError(String(error)));
+      return ok;
+    }).catch(error => {
+      if (epoch === navigationEpoch.current) { wantsPlayback.current = false; setNavigationError(String(error)); }
+      return false;
     });
   };
   const scrubTo = (ms: number) => {
     if (stream.route !== 'native') { void seek(ms); return; }
-    discardClicks();
-    videoRef.current?.pause();
-    const drag = scrub.current ??= { target: ms, last: position.current, running: false };
-    drag.target = ms;
-    if (drag.running) return;
-    drag.running = true;
-    const epoch = ++navigationEpoch.current;
+    navigationEpoch.current++;
+    cancelSeek();
+    requestedMs.current = null;
+    unconfirmed.current = true;
+    const video = videoRef.current;
+    video?.pause();
+    const distance = Math.abs(ms - (scrub.current ?? position.current));
+    scrub.current = ms;
     setNavigationError('');
-    void (async () => {
-      do {
-        const requested = drag.target, distance = Math.abs(requested - drag.last);
-        drag.last = requested;
-        let target = requested;
-        const anchors = activeIndex.current?.anchors;
-        if (anchors && distance > 1500) {
-          let low = 0, high = anchors.length - 1;
-          while (low < high) { const mid = (low + high) >>> 1; if (anchors[mid] < requested) low = mid + 1; else high = mid; }
-          const right = anchors[low], left = anchors[Math.max(0, low - 1)];
-          const nearest = Math.abs(requested - left) < Math.abs(requested - right) ? left : right;
-          if (Math.abs(nearest - requested) < distance) target = nearest;
-        }
-        await seekConfirmed(target, epoch);
-        if (requested === drag.target) break;
-      } while (scrub.current === drag && epoch === navigationEpoch.current);
-    })().catch(reason => { if (epoch === navigationEpoch.current) setNavigationError(String(reason)); })
-      .finally(() => { drag.running = false; });
+    if (!video || video.readyState < 1 || video.seeking) return;
+    // 拖动只展示临时画面。松开时 Timeline 会用最终目标发起独立定位。
+    let target = ms;
+    const anchors = activeIndex.current?.anchors;
+    if (anchors?.length && distance > 1500) {
+      let low = 0, high = anchors.length - 1;
+      while (low < high) { const mid = (low + high) >>> 1; if (anchors[mid] < ms) low = mid + 1; else high = mid; }
+      const right = anchors[low], left = anchors[Math.max(0, low - 1)];
+      const nearest = Math.abs(ms - left) < Math.abs(ms - right) ? left : right;
+      if (Math.abs(nearest - ms) < distance) target = nearest;
+    }
+    video.currentTime = Math.max(0, (target + offset + 0.001) / 1000);
   };
   const play = () => { if (isActive && !error) { wantsPlayback.current = true; if (stream.route !== 'native') { stream.controller.current?.play(); return; } if (navigating.current || unconfirmed.current) return; navigationEpoch.current++; void videoRef.current?.play().catch(error => setError(`播放失败：${error.message}`)); } };
   const pause = () => { wantsPlayback.current = false; stream.controller.current?.pause(); videoRef.current?.pause(); };
@@ -250,7 +246,9 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
   const stepSeconds = (seconds: number) => { if (isActive) void seek((requestedMs.current ?? current()) + seconds * 1000); };
   const stepFrame = (delta: number) => {
     if (!isActive) return;
-    discardClicks(); scrub.current = null;
+    // 连续逐帧操作按顺序累加，只有绝对定位与拖动才被新的逐帧请求取代。
+    if ((pendingSeek.current && !pendingSeek.current.stepping) || scrub.current !== null) { navigationEpoch.current++; cancelSeek(); }
+    requestedMs.current = null; scrub.current = null;
     pause(); setNavigationError(''); navigating.current = true;
     const epoch = navigationEpoch.current;
     navigation.current = navigation.current.then(async () => {
@@ -262,14 +260,16 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
           if (!await stream.controller.current?.seek(time, delta < 0 ? -1 : 1)) return;
           continue;
         }
-        const next = window.electronAPI?.adjacentFrame ? await window.electronAPI.adjacentFrame(videoPath, time, delta < 0 ? -1 : 1) : time + Math.sign(delta) * 1000 / fps;
+        const job = beginSeek(true);
+        job.used = true;
+        const next = window.electronAPI?.adjacentFrame ? await window.electronAPI.adjacentFrame(videoPath, time, delta < 0 ? -1 : 1, job.id) : time + Math.sign(delta) * 1000 / fps;
         if (navigationEpoch.current !== epoch) return;
-        const following = window.electronAPI?.adjacentFrame ? await window.electronAPI.adjacentFrame(videoPath, next, 1) : next + 1000 / fps;
+        const following = window.electronAPI?.adjacentFrame ? await window.electronAPI.adjacentFrame(videoPath, next, 1, job.id) : next + 1000 / fps;
         if (navigationEpoch.current !== epoch) return;
         // 定位到展示区间内部，避开浏览器在 VFR/B 帧边界的舍入；确认后仍保存原始帧时间。
-        if (!await seekConfirmed(next + Math.max(0, following - next) / 2, epoch, next)) return;
+        if (!await seekConfirmed(next + Math.max(0, following - next) / 2, epoch, next, job)) return;
       }
-    }).catch(error => { if (navigationEpoch.current === epoch) setNavigationError(`逐帧定位失败：${String(error)}`); }).finally(() => { if (navigationEpoch.current === epoch) { navigating.current = false; if (wantsPlayback.current) play(); } });
+    }).catch(error => { if (navigationEpoch.current === epoch) { cancelSeek(); setNavigationError(`逐帧定位失败：${String(error)}`); } }).finally(() => { if (navigationEpoch.current === epoch) { navigating.current = false; if (wantsPlayback.current) play(); } });
   };
   const cancelPreview = () => {
     if (request.current) void window.electronAPI?.cancelPlayback(request.current).catch(() => {});
@@ -295,11 +295,27 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
   useEffect(() => {
     sourceEpoch.current++; navigationEpoch.current++; position.current = 0; presented.current = null; navigating.current = true;
     wantsPlayback.current = false; setNavigationError(''); setPreview(null); setError(''); onPlayStateChange?.(false); cancelPreview();
-    return () => { discardClicks(); sourceEpoch.current++; navigationEpoch.current++; navigating.current = false; cancelPreview(); releasePreview(); };
+    return () => { cancelSeek(false); sourceEpoch.current++; navigationEpoch.current++; navigating.current = false; cancelPreview(); releasePreview(); };
   }, [videoPath]);
-  useEffect(() => { if (!isActive) { pause(); discardClicks(); scrub.current = null; navigationEpoch.current++; navigating.current = false; cancelPreview(); } }, [isActive]);
+  useLayoutEffect(() => {
+    if (stream.route !== 'native' || !isActive) return;
+    unconfirmed.current = true;
+    const video = videoRef.current!;
+    bindNative();
+    void seek(position.current);
+    return () => {
+      navigationEpoch.current++;
+      cancelSeek(false);
+      stopFrames.current?.();
+      stopFrames.current = null;
+      unconfirmed.current = true;
+      video.removeAttribute('src');
+      video.load();
+    };
+  }, [stream.route, isActive, playbackPath, offset, initialIndex, sourceIdentity]);
+  useEffect(() => { if (!isActive) { pause(); requestedMs.current = null; scrub.current = null; navigationEpoch.current++; navigating.current = false; cancelPreview(); } }, [isActive]);
   useEffect(() => window.electronAPI?.onPreviewProgress(event => { if (request.current === event.requestId) setProgress(event.percent); }), []);
-  useImperativeHandle(ref, () => ({ seekTo: seek, scrubTo, play, pause, togglePlay, stepFrame, stepSeconds, getCurrentTimeMs: current, getIsPlaying: () => Boolean(videoRef.current && !videoRef.current.paused), isNavigating: () => navigating.current || !!clickQueue.current || !!scrub.current || unconfirmed.current }));
+  useImperativeHandle(ref, () => ({ seekTo: seek, scrubTo, play, pause, togglePlay, stepFrame, stepSeconds, getCurrentTimeMs: current, getIsPlaying: () => Boolean(videoRef.current && !videoRef.current.paused), isNavigating: () => stream.route === 'pending' || navigating.current || !!pendingSeek.current || scrub.current !== null || unconfirmed.current }));
   useEffect(() => { if (auditionRange && isActive) { void seek(auditionRange.startMs).then(ok => { if (ok) play(); }); } }, [auditionRange, isActive]);
   useEffect(() => {
     const handle = (event: KeyboardEvent) => {
@@ -310,16 +326,15 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
     };
     window.addEventListener('keydown', handle); return () => window.removeEventListener('keydown', handle);
   });
-  const source = stream.route === 'native' ? (/^(https?:|media:)/.test(playbackPath) ? playbackPath : `media://video?path=${encodeURIComponent(playbackPath)}` + (initialIndex ? '&seekIndex=' + encodeURIComponent(initialIndex.identity) : '')) : undefined;
   return <div className="w-full flex-1 min-h-0 flex flex-col rounded-2xl overflow-hidden bg-[#161b22]/90 border border-white/10 shadow-2xl">
     <div ref={viewport} className="relative flex-1 min-h-0 w-full bg-black/95 flex items-center justify-center overflow-hidden select-none">
       <div
         style={{ width: contentWidth, height: contentWidth / ratio }}
         className="relative flex-none flex items-center justify-center max-h-full max-w-full"
       >
-        <video ref={videoRef} src={source} muted={muted} onLoadedMetadata={() => { applyPlaybackRate(); applyAudio(); if (stream.route === 'native' && (!activeIndex.current || activeIndex.current === initialIndex) && !clickQueue.current) void seek(position.current); }} onPlay={() => onPlayStateChange?.(true)} onPause={() => onPlayStateChange?.(false)} onEnded={() => { wantsPlayback.current = false; stream.controller.current?.pause(); }} onClick={togglePlay} onError={() => {
+        <video ref={videoRef} muted={muted} onLoadedMetadata={() => { applyPlaybackRate(); applyAudio(); }} onPlay={() => onPlayStateChange?.(true)} onPause={() => onPlayStateChange?.(false)} onEnded={() => { wantsPlayback.current = false; stream.controller.current?.pause(); }} onClick={togglePlay} onError={() => {
           if (stream.route !== 'native') return;
-          discardClicks(); navigationEpoch.current++; pause(); navigating.current = false; presented.current = null;
+          cancelSeek(); navigationEpoch.current++; pause(); navigating.current = false; presented.current = null;
           setNavigationError(''); setError('当前素材播放失败，请重试播放或手动生成兼容预览。');
           onPlayStateChange?.(false);
         }} className="w-full h-full object-contain cursor-pointer" />

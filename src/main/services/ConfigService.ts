@@ -4,7 +4,78 @@ import { AppConfig, DEFAULT_APP_CONFIG } from '../../shared/types';
 import { CompressConfig } from '../../shared/types';
 import { resolveOutputBatch, resolveOutputDirectory } from './OutputPathResolver';
 import { resolveFormats } from './MediaFormatResolver';
-import { acquireDataDirectory } from './DataDirectoryLock';
+import { randomUUID } from 'node:crypto';
+import { acquireDataDirectory, directoryIdentity } from './DataDirectoryLock';
+
+function readOptional(file: string) {
+  try { return fs.readFileSync(file); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+function replaceJson(file: string, value: unknown, check?: () => void) {
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { flag: 'wx' });
+    check?.();
+    fs.renameSync(tmp, file);
+  } finally { try { fs.unlinkSync(tmp); } catch {} }
+}
+
+function checkOriginal(file: string, bytes: Buffer) {
+  if (!fs.readFileSync(file).equals(bytes)) throw new Error(`文件已变化，已停止覆盖：${file}`);
+}
+
+function backupOriginal(file: string, bytes: Buffer, backup: string) {
+  fs.writeFileSync(backup, bytes, { flag: 'wx' });
+  if (!fs.readFileSync(backup).equals(bytes)) throw new Error(`备份校验失败：${backup}`);
+  checkOriginal(file, bytes);
+}
+
+export class DamagedConfig extends Error {
+  readonly backup: string;
+  constructor(readonly file: string, readonly bytes: Buffer) {
+    super(`无法识别配置，已保留原文件：${file}`);
+    this.backup = `${file}.${randomUUID()}.bak`;
+  }
+}
+
+export class RecoveryCanceled extends Error {}
+
+function desktopDefaults(directory: string): AppConfig {
+  return { ...DEFAULT_APP_CONFIG, dataDirectory: directory, plansStoragePath: plansDirectoryFor(directory) };
+}
+
+function parseConfig(file: string, raw: Buffer, defaults: AppConfig) {
+  let parsed;
+  try { parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw)); }
+  catch { throw new DamagedConfig(file, raw); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+      Object.entries(defaults).some(([key, value]) => key in parsed && typeof parsed[key] !== typeof value) ||
+      ('playbackVolume' in parsed && (!Number.isInteger(parsed.playbackVolume) || parsed.playbackVolume < 0 || parsed.playbackVolume > 100))) {
+    throw new DamagedConfig(file, raw);
+  }
+  return { ...defaults, ...parsed, dataDirectory: defaults.dataDirectory, plansStoragePath: defaults.plansStoragePath };
+}
+
+function saveBinding(host: string, directory: string) {
+  const file = path.join(host, 'workspace.json'), bytes = readOptional(file);
+  const local = directoryIdentity(host) === directoryIdentity(directory);
+  if (!bytes && local) return;
+  if (bytes) {
+    if (!local) {
+      try { if (JSON.parse(bytes.toString()).dataDirectory === directory) return; } catch { /* 失效的指针也要备份。 */ }
+    }
+    backupOriginal(file, bytes, `${file}.${randomUUID()}.bak`);
+  }
+  if (local) fs.unlinkSync(file);
+  else replaceJson(file, { dataDirectory: directory }, () => {
+    if (bytes) checkOriginal(file, bytes);
+    else if (readOptional(file)) throw new Error('绑定已变化，请重新选择');
+  });
+}
 
 export function plansDirectoryFor(dataDirectory: string): string {
   return path.join(dataDirectory, 'plans');
@@ -18,18 +89,46 @@ export class ConfigService {
   constructor(dataDir: string = process.cwd(), configPath?: string, private mode: 'desktop' | 'cli' = 'desktop') {
     this.dataDir = path.resolve(dataDir);
     if (mode === 'desktop') ConfigService.assertDesktopDirectory(this.dataDir);
+    else fs.mkdirSync(this.dataDir, { recursive: true });
     this.configPath = configPath || path.join(this.dataDir, 'config.json');
     this.currentConfig = this.loadOrCreateConfig();
   }
   private static assertDesktopDirectory(directory: string) {
-    if (fs.existsSync(path.join(directory, '.videocuttool-cli.json'))) throw new Error('CLI 专用数据目录不能绑定到桌面，请选择独立目录');
+    if (fs.statSync(path.join(directory, '.videocuttool-cli.json'), { throwIfNoEntry: false })) throw new Error('CLI 专用数据目录不能绑定到桌面，请选择独立目录');
   }
 
-  static async openDesktopDirectory(exeDir: string, dataDir: string, writePointer: boolean) {
+  static async openDesktopDirectory(exeDir: string, dataDir: string, selected: boolean,
+    recover?: (problem: DamagedConfig) => Promise<boolean>, checkActive = () => {}) {
+    const expected = directoryIdentity(dataDir);
     const lock = await acquireDataDirectory(dataDir);
+    const check = () => {
+      checkActive();
+      if (lock.identity !== expected || directoryIdentity(dataDir) !== expected || directoryIdentity(lock.directory) !== expected) {
+        throw new Error(`数据目录已变化，请重新选择：${dataDir}`);
+      }
+      ConfigService.assertDesktopDirectory(lock.directory);
+    };
     try {
-      const config = writePointer ? ConfigService.setupDataDirectory(exeDir, lock.directory) : new ConfigService(lock.directory);
-      return { config, close: lock.close };
+      check();
+      let config: ConfigService;
+      try { config = new ConfigService(lock.directory); }
+      catch (error) {
+        if (!selected || !recover || !(error instanceof DamagedConfig)) throw error;
+        if (!await recover(error)) throw new RecoveryCanceled();
+        check();
+        backupOriginal(error.file, error.bytes, error.backup);
+        try {
+          replaceJson(error.file, desktopDefaults(lock.directory), () => { check(); checkOriginal(error.file, error.bytes); });
+          config = new ConfigService(lock.directory);
+        } catch (reason) { throw new Error(`重建失败，备份保留在 ${error.backup}。${String(reason)}`); }
+      }
+      check();
+      let bindingError: string | undefined;
+      if (selected) {
+        try { saveBinding(exeDir, lock.directory); }
+        catch (error) { bindingError = `未能记住本次选择，下次启动请检查数据目录。${String(error)}`; }
+      }
+      return { config, close: lock.close, bindingError };
     } catch (error) {
       await lock.close();
       throw error;
@@ -42,71 +141,22 @@ export class ConfigService {
   public static resolveDataDirectory(baseDir: string): { dataDir: string | null; isPointer: boolean } {
     const resolvedBase = path.resolve(baseDir);
     const workspaceConfig = path.join(resolvedBase, 'workspace.json');
-    if (fs.existsSync(workspaceConfig)) {
+    const raw = readOptional(workspaceConfig);
+    if (raw) {
+      let target: unknown;
       try {
-        const parsed = JSON.parse(fs.readFileSync(workspaceConfig, 'utf-8'));
-        if (parsed && typeof parsed.dataDirectory === 'string' && parsed.dataDirectory) {
-          const targetDir = path.resolve(parsed.dataDirectory);
-          const isPointer = resolvedBase !== targetDir;
-          return fs.existsSync(targetDir) ? { dataDir: targetDir, isPointer } : { dataDir: null, isPointer: true };
-        }
-      } catch (err) {
-        console.warn(`解析工作区指针失败 (${workspaceConfig}):`, err);
+        target = JSON.parse(raw.toString('utf-8'))?.dataDirectory;
+      } catch { /* 无效绑定须由用户重新选择。 */ }
+      if (typeof target === 'string' && path.isAbsolute(target) && !target.includes('\0')) {
+        const targetDir = path.resolve(target);
+        if (fs.statSync(targetDir, { throwIfNoEntry: false })?.isDirectory()) return { dataDir: targetDir, isPointer: resolvedBase !== targetDir };
       }
       return { dataDir: null, isPointer: true };
     }
-    if (fs.existsSync(path.join(resolvedBase, 'config.json'))) {
+    if (fs.statSync(path.join(resolvedBase, 'config.json'), { throwIfNoEntry: false })) {
       return { dataDir: resolvedBase, isPointer: false };
     }
     return { dataDir: null, isPointer: false };
-  }
-
-  /**
-   * 初始化用户选定的工作数据目录，并在 exe 同级目录写入轻量指向配置 (workspace.json)
-   */
-  public static setupDataDirectory(
-    exeDir: string,
-    selectedDataDir: string,
-    overrides?: Partial<AppConfig>
-  ): ConfigService {
-    const resolvedDataDir = path.resolve(selectedDataDir);
-    ConfigService.assertDesktopDirectory(resolvedDataDir);
-    if (!fs.existsSync(resolvedDataDir)) {
-      fs.mkdirSync(resolvedDataDir, { recursive: true });
-    }
-
-    const plansDir = plansDirectoryFor(resolvedDataDir);
-    if (!fs.existsSync(plansDir)) {
-      fs.mkdirSync(plansDir, { recursive: true });
-    }
-
-    const targetConfigPath = path.join(resolvedDataDir, 'config.json');
-    if (!fs.existsSync(targetConfigPath)) {
-      const initialConfig: AppConfig = {
-        ...DEFAULT_APP_CONFIG,
-        dataDirectory: resolvedDataDir,
-        plansStoragePath: plansDir,
-        ...(overrides || {}),
-      };
-      fs.writeFileSync(targetConfigPath, JSON.stringify(initialConfig, null, 2), 'utf-8');
-    }
-
-    // 若数据目录与 exe 所在目录不同，在 exe 同级写入微型工作区指针配置 (workspace.json)
-    const resolvedExeDir = path.resolve(exeDir);
-    if (resolvedExeDir !== resolvedDataDir) {
-      const pointerConfigPath = path.join(resolvedExeDir, 'workspace.json');
-      try {
-        fs.writeFileSync(
-          pointerConfigPath,
-          JSON.stringify({ dataDirectory: resolvedDataDir }, null, 2),
-          'utf-8'
-        );
-      } catch (err) {
-        console.warn('在可执行程序同级写入 workspace.json 失败（可能处于写保护目录）:', err);
-      }
-    }
-
-    return new ConfigService(resolvedDataDir, targetConfigPath);
   }
 
   public getDataDirectory(): string {
@@ -117,30 +167,14 @@ export class ConfigService {
     return plansDirectoryFor(this.dataDir);
   }
 
-  /**
-   * 加载或自愈创建默认 config.json
-   */
+  /** 只有确认文件不存在时才允许初始化。 */
   public loadOrCreateConfig(): AppConfig {
-    const defaults: AppConfig = this.mode === 'cli' ? { ...DEFAULT_APP_CONFIG, dataDirectory: this.dataDir, plansStoragePath: this.getPlansDirectory(), ffmpegPath: '', ffprobePath: '', notifyOnExportComplete: false } : DEFAULT_APP_CONFIG;
-    try {
-      if (fs.existsSync(this.configPath)) {
-        const raw = fs.readFileSync(this.configPath, 'utf-8');
-        const parsed = JSON.parse(raw);
-        // 与默认值安全浅合并，补齐可能缺失的字段（自愈能力）
-        const merged: AppConfig = {
-          ...defaults,
-          ...parsed,
-        };
-        return merged;
-      }
-    } catch (err) {
-      if (this.mode === 'cli') throw err;
-      console.warn('读取 config.json 失败，将重新生成默认配置:', err);
-    }
-
-    // 文件不存在或损坏，原子写入默认配置
-    this.saveConfig(defaults);
-    return { ...defaults };
+    const defaults = desktopDefaults(this.dataDir);
+    if (this.mode === 'cli') Object.assign(defaults, { ffmpegPath: '', ffprobePath: '', notifyOnExportComplete: false });
+    const raw = readOptional(this.configPath);
+    if (raw) return parseConfig(this.configPath, raw, defaults);
+    fs.writeFileSync(this.configPath, JSON.stringify(defaults, null, 2), { flag: 'wx' });
+    return defaults;
   }
 
   /**
@@ -158,13 +192,7 @@ export class ConfigService {
       ...this.currentConfig,
       ...newConfig,
     };
-    const dir = path.dirname(this.configPath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-    const temporary = `${this.configPath}.${process.pid}.tmp`;
-    try { fs.writeFileSync(temporary, JSON.stringify(nextConfig, null, 2), 'utf-8'); fs.renameSync(temporary, this.configPath); }
-    finally { try { fs.unlinkSync(temporary); } catch {} }
+    replaceJson(this.configPath, nextConfig);
     this.currentConfig = nextConfig;
     return { ...this.currentConfig };
   }

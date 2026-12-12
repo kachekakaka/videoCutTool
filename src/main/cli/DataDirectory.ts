@@ -5,6 +5,7 @@ import { acquireDataDirectory, directorySocketName } from '../services/DataDirec
 
 export const cliMarker = '.videocuttool-cli.json';
 export async function acquireCliDirectory(directory: string) {
+  await fs.promises.mkdir(directory, { recursive: true });
   const lock = await acquireDataDirectory(directory);
   const real = lock.directory;
   try {

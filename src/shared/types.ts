@@ -3,6 +3,10 @@
  * 对齐 CONTEXT.md 与 ADR-0001 / ADR-0003
  */
 
+export type RecoveryChoice = 'change' | 'rebuild' | 'exit';
+export type StartupState = { status: 'starting' | 'ready' } |
+  { status: 'recovery'; id: string; file: string; backup: string };
+
 export interface AppConfig {
   version: string;
   dataDirectory?: string;

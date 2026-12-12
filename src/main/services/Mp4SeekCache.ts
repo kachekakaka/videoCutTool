@@ -7,7 +7,7 @@ import { promisify } from 'util';
 import type { Mp4SeekOverlay } from './Mp4Index';
 
 const compress = promisify(gzip), decompress = promisify(gunzip);
-const filename = 'preview-seek-v2.bin';
+const filename = 'preview-seek-v3.bin';
 const limit = 32 * 1024 * 1024;
 
 // 只接受构建器能生成的字节范围。预览补丁始终绑定同一份原片，损坏时走原有的画面确认流程。
@@ -38,7 +38,7 @@ export async function readSavedSeekIndex(directory: string, identity: string, si
     try {
       if ((await file.stat()).size > limit) return;
       const record = deserialize(await decompress(await file.readFile(), { maxOutputLength: limit }));
-      if (record?.identity === identity && valid(record.index, size)) return record.index;
+      if (record?.confirmed === true && record.identity === identity && valid(record.index, size)) return record.index;
     } finally { await file.close(); }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') console.warn('跳过不可读的预览校正索引', error);
@@ -47,7 +47,7 @@ export async function readSavedSeekIndex(directory: string, identity: string, si
 
 export async function writeSavedSeekIndex(directory: string, identity: string, index: Mp4SeekOverlay) {
   const dest = path.join(directory, filename), staging = dest + '.' + randomUUID() + '.tmp';
-  const bytes = await compress(serialize({ identity, index }));
+  const bytes = await compress(serialize({ identity, confirmed: true, index }));
   const file = await fs.promises.open(staging, 'wx');
   try {
     try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }

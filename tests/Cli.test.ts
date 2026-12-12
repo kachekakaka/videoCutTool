@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { parseArguments } from '../src/main/cli/arguments';
 import { acquireCliDirectory } from '../src/main/cli/DataDirectory';
 import { ConfigService } from '../src/main/services/ConfigService';
@@ -42,7 +42,6 @@ describe('CLI 参数和数据目录', () => {
       const cliConfig = new ConfigService(directory, undefined, 'cli').getConfig();
       expect(cliConfig.ffmpegPath).toBe(''); expect(cliConfig.ffprobePath).toBe('');
       expect(cliConfig.plansStoragePath).toBe(path.join(directory, 'plans'));
-      expect(() => ConfigService.setupDataDirectory(host, directory)).toThrow('CLI');
       expect(fs.existsSync(path.join(host, 'workspace.json'))).toBe(false);
     } finally { await first.close(); }
     const second = await acquireCliDirectory(alias); await second.close();
@@ -61,6 +60,70 @@ describe('CLI 参数和数据目录', () => {
     await fs.promises.rm(external, { recursive: true });
     expect(ConfigService.resolveDataDirectory(host)).toEqual({ dataDir: null, isPointer: true });
   });
+  it.each(['{', 'null', '[]', '{"playbackVolume":"5"}', '{"autoConcatSingleFile":1}'])('损坏配置 %s 只在重新选择并确认后备份重建', async raw => {
+    const host = await caseDirectory(root, 'recover-'), file = path.join(host, 'config.json');
+    fs.writeFileSync(file, raw);
+    const decision = vi.fn(async () => true);
+    await expect(ConfigService.openDesktopDirectory(host, host, false, decision)).rejects.toThrow('已保留');
+    expect(decision).not.toHaveBeenCalled();
+    await expect(ConfigService.openDesktopDirectory(host, host, true, async () => false)).rejects.toThrow();
+    expect(fs.readFileSync(file, 'utf8')).toBe(raw);
+    const opened = await ConfigService.openDesktopDirectory(host, host, true, decision);
+    try {
+      expect(decision).toHaveBeenCalledTimes(1);
+      const backup = fs.readdirSync(host).find(name => name.endsWith('.bak'))!;
+      expect(fs.readFileSync(path.join(host, backup))).toEqual(Buffer.from(raw));
+      expect(opened.config.getConfig()).toMatchObject({ dataDirectory: host, plansStoragePath: path.join(host, 'plans') });
+    } finally { await opened.close(); }
+  });
+  it('备份文件已占用或确认期间配置发生变化时不覆盖，异常后可再次取锁', async () => {
+    const host = await caseDirectory(root, 'changed-'), file = path.join(host, 'config.json');
+    fs.writeFileSync(file, '损坏');
+    await expect(ConfigService.openDesktopDirectory(host, host, true, async problem => {
+      fs.writeFileSync(problem.backup, '已占用'); return true;
+    })).rejects.toMatchObject({ code: 'EEXIST' });
+    expect(fs.readFileSync(file, 'utf8')).toBe('损坏');
+    await expect(ConfigService.openDesktopDirectory(host, host, true, async () => {
+      fs.writeFileSync(file, '{"playbackVolume":17}'); return true;
+    })).rejects.toThrow('文件已变化');
+    const opened = await ConfigService.openDesktopDirectory(host, host, false);
+    try { expect(opened.config.getConfig().playbackVolume).toBe(17); } finally { await opened.close(); }
+  });
+  it('按最终选择改绑或解绑，有效与损坏指针均留存原件，目录消失时不补建', async () => {
+    const host = await caseDirectory(root, 'binding-'), pointer = path.join(host, 'workspace.json');
+    const a = path.join(host, 'a'), b = path.join(host, 'b');
+    fs.mkdirSync(a); fs.mkdirSync(b);
+    fs.writeFileSync(path.join(a, 'config.json'), '损坏');
+    fs.writeFileSync(pointer, JSON.stringify({ dataDirectory: a }));
+    const original = fs.readFileSync(pointer);
+    expect(ConfigService.resolveDataDirectory(host).dataDir).toBe(a);
+    for (const chosen of [host, b, host]) {
+      const opened = await ConfigService.openDesktopDirectory(host, chosen, true);
+      await opened.close();
+      expect(ConfigService.resolveDataDirectory(host).dataDir).toBe(chosen);
+    }
+    expect(fs.readdirSync(host).some(name => name.endsWith('.bak') && fs.readFileSync(path.join(host, name)).equals(original))).toBe(true);
+    expect(fs.readFileSync(path.join(a, 'config.json'), 'utf8')).toBe('损坏');
+    fs.writeFileSync(pointer, '{}');
+    await (await ConfigService.openDesktopDirectory(host, host, true)).close();
+    expect(fs.existsSync(pointer)).toBe(false);
+    const missing = path.join(host, 'missing');
+    await expect(ConfigService.openDesktopDirectory(host, missing, false)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(fs.existsSync(missing)).toBe(false);
+    await (await acquireCliDirectory(missing)).close();
+  });
+  it('工作区指针写入失败时提示未记住选择并保留旧值', async () => {
+    const host = await caseDirectory(root, 'pointer-fail-'), data = path.join(host, 'data');
+    fs.mkdirSync(data); fs.writeFileSync(path.join(host, 'workspace.json'), '{}');
+    const rename = vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => { throw new Error('写保护'); });
+    try {
+      const opened = await ConfigService.openDesktopDirectory(host, data, true);
+      try {
+        expect(opened.bindingError).toContain('未能记住');
+        expect(fs.readFileSync(path.join(host, 'workspace.json'), 'utf8')).toBe('{}');
+      } finally { await opened.close(); }
+    } finally { rename.mockRestore(); }
+  });
   it('不同桌面宿主共享数据目录锁，第二个宿主不会写入工作区指向', async () => {
     const directory = await caseDirectory(root, 'desktop-lock-');
     const firstHost = path.join(directory, 'first'), secondHost = path.join(directory, 'second');
@@ -72,6 +135,7 @@ describe('CLI 参数和数据目录', () => {
       first.config.saveConfig({ notifyOnExportComplete: false });
       await expect(ConfigService.openDesktopDirectory(secondHost, alias, true)).rejects.toMatchObject({ code: 'DIRECTORY_BUSY' });
       expect(fs.existsSync(path.join(secondHost, 'workspace.json'))).toBe(false);
+      await fs.promises.mkdir(path.join(directory, 'independent'));
       const independent = await ConfigService.openDesktopDirectory(secondHost, path.join(directory, 'independent'), false);
       await independent.close();
       await expect(acquireCliDirectory(alias)).rejects.toMatchObject({ code: 'DIRECTORY_BUSY' });

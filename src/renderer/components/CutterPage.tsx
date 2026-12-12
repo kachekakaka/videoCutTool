@@ -622,12 +622,16 @@ export const CutterPage: React.FC<CutterPageProps> = ({
           if (!isCurrent()) return;
         }
         if (snapshot?.error) { if (snapshot.errorCode === 'TIMELINE_DISCONTINUITY') setRepairSource(filePath); throw new Error(snapshot.error); }
-        const basicMeta = snapshot?.metadata ?? await window.electronAPI.probeBasic(filePath);
+        const basicMeta = snapshot?.metadata ?? await api.probeBasic(filePath, id);
 
         if (!isCurrent()) return;
+        const source = basicMeta.filePath, identity = basicMeta.sourceIdentity;
+        if (!identity || (recordToLoad && (recordToLoad.sourcePath !== source || recordToLoad.sourceIdentity !== identity))) {
+          throw new Error('素材路径或版本已变化，原方案已保留，请重新打开');
+        }
         setMetadata(basicMeta);
         if (!streaming) playerRef.current?.seekTo(0);
-        onVideoLoaded(filePath);
+        onVideoLoaded(source);
         if (!streaming) setCurrentTimeMs(0);
         setHistory([]);
         setFuture([]);
@@ -642,12 +646,12 @@ export const CutterPage: React.FC<CutterPageProps> = ({
         setSpatialScope('global');
 
         let newDraft: RetentionDraft;
-        if (recordToLoad && recordToLoad.sourcePath === filePath) {
+        if (recordToLoad) {
           newDraft = RetentionDraft.fromRecord(recordToLoad, basicMeta.durationMs);
           setCurrentPlanId(recordToLoad.id);
           setCurrentPlanTitle(recordToLoad.title);
         } else {
-          newDraft = new RetentionDraft(filePath, basicMeta.durationMs);
+          newDraft = new RetentionDraft(source, basicMeta.durationMs);
           newDraft.setOutputMode(appConfig.autoConcatSingleFile ? 'single' : 'separate');
           newDraft.stripOriginalCover = appConfig.stripOriginalCover;
           setCurrentPlanId(null);
@@ -671,10 +675,11 @@ export const CutterPage: React.FC<CutterPageProps> = ({
           setIsKeyframeScanning(true);
           const id = crypto.randomUUID(); scanId.current = id;
           window.electronAPI
-            .probeKeyframes(filePath, id)
-            .then((keyframes) => {
+            .probeKeyframes(source, id)
+            .then((result) => {
               if (!isCurrent()) return;
-              setMetadata((prev) => (prev && prev.filePath === filePath ? { ...prev, keyframes } : prev));
+              if (result.filePath !== source || result.sourceIdentity !== identity) throw new Error('扫描期间素材已变化，请重新打开');
+              setMetadata(prev => prev?.sourceIdentity === identity && prev.filePath === source ? { ...prev, keyframes: result.keyframes } : prev);
               setIsKeyframeScanning(false);
               if (scanId.current === id) scanId.current = null;
             })
@@ -1364,6 +1369,7 @@ export const CutterPage: React.FC<CutterPageProps> = ({
             <VideoPlayer
               key={metadata.sourceIdentity ?? metadata.filePath}
               savedSeekIndex={metadata.previewSeekIndex}
+              sourceIdentity={metadata.sourceIdentity}
               ref={playerRef}
               playbackRate={playbackRate}
               volume={playbackAudio.volume}

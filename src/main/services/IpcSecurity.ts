@@ -74,7 +74,7 @@ export class FileAccessRegistry {
     if (!(await fs.promises.stat(resolved)).isFile()) throw new Error('素材不是普通文件');
     assertCanRegister?.();
     this.media.set(this.key(file), this.key(resolved)); this.media.set(this.key(resolved), this.key(resolved));
-    this.allowReveal(file); return file;
+    this.allowReveal(file); this.allowReveal(resolved); return file;
   }
   async check(file: string): Promise<string> {
     localPath(file);

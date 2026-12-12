@@ -8,13 +8,16 @@ import { MediaIndexStore } from './MediaIndexStore';
 import { StreamPlaybackIndexService } from './StreamPlaybackIndexService';
 import { openIndexedFlv } from './IndexedFlvInput';
 import { readMp4Keyframes } from './Mp4Index';
+import { frameEpsilon, type FrameBounds } from '../../shared/frameConfirmation';
+
+interface FrameWindow { points: number[]; center: number; videoStart: number; reachesEnd: boolean }
 
 interface FrameIndex { version: 5; identity: string; points: KeyframePoint[] }
 export class KeyframeProber {
   private ffprobePath: string;
   private pending = new Map<string, SharedJob<FrameIndex>>();
   private limiter = new MediaLimiter(() => 1);
-  private frameWindows = new Map<string, { points: number[]; center: number }>();
+  private frameWindows = new Map<string, FrameWindow>();
   private closing = false;
   constructor(readonly store: MediaIndexStore, readonly streamIndexes: StreamPlaybackIndexService, private readonly maintenance: CacheMaintenanceService, preferredPath?: string) {
     this.ffprobePath = resolveTool('ffprobe', preferredPath);
@@ -123,23 +126,45 @@ export class KeyframeProber {
   private toMetadata(file: string, info: ProbedFile, points?: KeyframePoint[]): MediaMetadata {
     return { sourceIdentity: fileIdentity(file), filePath: file, fileName: path.basename(file), durationMs: info.durationMs, width: info.width, height: info.height, displayAspectRatio: info.displayAspectRatio, fps: info.fps, keyframes: points?.map(point => Math.max(0, point.timeMs)) || [0], keyframePoints: points, timeOrigin: info.origin, streams: info.streams };
   }
-  async adjacentFrame(file: string, currentMs: number, direction: number): Promise<number> {
+  async adjacentFrame(file: string, currentMs: number, direction: number, signal?: AbortSignal): Promise<number> {
+    if (![-1, 1].includes(direction)) throw new Error('逐帧参数无效');
+    const { points } = await this.frameWindow(file, currentMs, signal);
+    return direction > 0
+      ? points.find(point => point > currentMs + frameEpsilon) ?? currentMs
+      : [...points].reverse().find(point => point < currentMs - frameEpsilon) ?? points[0];
+  }
+  async frameBounds(file: string, currentMs: number, signal?: AbortSignal): Promise<FrameBounds> {
+    const window = await this.frameWindow(file, currentMs, signal);
+    const index = window.points.findIndex(time => Math.abs(time - currentMs) < frameEpsilon);
+    if (index < 0) throw new Error('未能核对展示帧时间，请重新定位');
+    return {
+      next: window.points[index + 1],
+      first: index === 0 && Math.abs(window.videoStart - currentMs) < frameEpsilon,
+      last: index === window.points.length - 1 && window.reachesEnd,
+    };
+  }
+  private async frameWindow(file: string, currentMs: number, signal?: AbortSignal): Promise<FrameWindow> {
     this.maintenance.protect(file);
-    if (this.closing || !Number.isFinite(currentMs) || currentMs < 0 || ![-1, 1].includes(direction)) throw new Error('逐帧参数无效');
+    if (this.closing || signal?.aborted) throw abortError();
+    if (!Number.isFinite(currentMs) || currentMs < 0) throw new Error('逐帧参数无效');
     const tool = this.ffprobePath, identity = `${tool}:${await fileIdentityAsync(file)}`;
     const cached = this.frameWindows.get(identity);
-    const nextFrom = (points: number[]) => direction > 0 ? points.find(point => point > currentMs + 0.01) : [...points].reverse().find(point => point < currentMs - 0.01);
-    if (cached && Math.abs(cached.center - currentMs) < 1800) { const target = nextFrom(cached.points); if (target !== undefined) return target; }
-    const info = await probeFile(file, tool);
+    if (cached && Math.abs(cached.center - currentMs) < 1800 &&
+        currentMs > cached.points[0] + frameEpsilon && currentMs < cached.points[cached.points.length - 1] - frameEpsilon) return cached;
+    const info = await probeFile(file, tool, signal);
     const relative = millisecondsTime(Math.max(0, currentMs - 2000));
     const absolute: MediaTime = rational(BigInt(relative.numerator) * BigInt(info.origin.denominator) + BigInt(info.origin.numerator) * BigInt(relative.denominator), BigInt(relative.denominator) * BigInt(info.origin.denominator));
     const end = millisecondsTime(Math.min(info.durationMs + 1000, currentMs + 3000));
     const absoluteEnd = rational(BigInt(end.numerator) * BigInt(info.origin.denominator) + BigInt(info.origin.numerator) * BigInt(end.denominator), BigInt(end.denominator) * BigInt(info.origin.denominator));
-    const output = await runMediaTool(tool, ['-v', 'error', '-select_streams', String(info.videoIndex), '-read_intervals', `${formatMicroseconds(ceilMicroseconds(absolute))}%${formatMicroseconds(ceilMicroseconds(absoluteEnd))}`, '-show_frames', '-show_entries', 'frame=best_effort_timestamp,pts', '-of', 'json', file], { timeoutMs: 30000 });
+    const reachesEnd = currentMs + 3000 >= info.durationMs;
+    const interval = `${formatMicroseconds(ceilMicroseconds(absolute))}%${reachesEnd ? '' : formatMicroseconds(ceilMicroseconds(absoluteEnd))}`;
+    const output = await runMediaTool(tool, ['-v', 'error', '-select_streams', String(info.videoIndex), '-read_intervals', interval, '-show_frames', '-show_entries', 'frame=best_effort_timestamp,pts', '-of', 'json', file], { signal, timeoutMs: 30000 });
+    if (signal?.aborted || identity !== `${tool}:${await fileIdentityAsync(file)}`) throw abortError();
     const points = this.parseFrames(JSON.parse(output).frames, info).map(point => Math.max(0, point.timeMs));
-    this.frameWindows.set(identity, { center: currentMs, points });
-    if (this.frameWindows.size > 3) this.frameWindows.delete(this.frameWindows.keys().next().value!);
     if (!points.length) throw new Error('未能读取当前位置附近的展示帧');
-    return nextFrom(points) ?? (direction > 0 ? Math.max(currentMs, points[points.length - 1]) : points[0]);
+    const result = { center: currentMs, points, videoStart: info.videoStartMs, reachesEnd };
+    this.frameWindows.set(identity, result);
+    if (this.frameWindows.size > 3) this.frameWindows.delete(this.frameWindows.keys().next().value!);
+    return result;
   }
 }

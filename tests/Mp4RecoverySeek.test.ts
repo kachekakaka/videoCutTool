@@ -2,9 +2,77 @@ import fs from 'fs/promises';
 import path from 'path';
 import { describe, expect, it } from 'vitest';
 import { recoveryNal } from '../src/main/services/H264RecoveryPoint';
+import { Mp4PreviewRequests } from '../src/main/services/Mp4PreviewRequests';
+import { readSavedSeekIndex, writeSavedSeekIndex } from '../src/main/services/Mp4SeekCache';
+import { frameMatches } from '../src/shared/frameConfirmation';
+import { caseDirectory } from './caseDirectory';
 import { previewExtraBytes, readMp4SeekRange, type Mp4SeekOverlay } from '../src/main/services/Mp4SeekRange';
 
 describe('MP4 预览恢复点', () => {
+  it('下一帧起点归下一帧，支持长展示帧和已证实的片头片尾', () => {
+    const span = { first: false, last: false, next: 1000 };
+    expect(frameMatches(1000, 958.333, undefined, span)).toBe(false);
+    expect(frameMatches(999, 958.333, undefined, span)).toBe(true);
+    expect(frameMatches(1000, 1000.001)).toBe(true);
+    expect(frameMatches(1000, 1016.667)).toBe(false);
+    expect(frameMatches(1000, 0, undefined, { ...span, next: 1200 })).toBe(true);
+    expect(frameMatches(0, 42, undefined, { ...span, first: true })).toBe(true);
+    expect(frameMatches(0, 42, undefined, span)).toBe(false);
+    expect(frameMatches(1234, 1200, undefined, { first: false, last: true })).toBe(true);
+    expect(frameMatches(1234, 1200, undefined, { first: false, last: false })).toBeUndefined();
+    expect(frameMatches(1234, 1200, 1210)).toBe(false);
+  });
+  const overlay: Mp4SeekOverlay = { anchors: [0], patches: [{ start: 1, bytes: Buffer.from('a') }] };
+  it('试用地址只对对应请求生效，确认后分段可读，释放后可按版本重开', async () => {
+    const pool = new Mp4PreviewRequests();
+    await pool.run('1:2:a', async () => pool.stage('1:2:a', 'a.mp4', 'source', overlay));
+    expect(pool.read('source')).toBeUndefined();
+    expect(pool.read('source', '1:1:a')).toBeUndefined();
+    expect(pool.read('other', '1:2:a')).toBeUndefined();
+    expect(pool.read('source', '1:2:a')).toBe(overlay);
+    await pool.confirm('1:2:a', async (file, identity) => {
+      expect([file, identity]).toEqual(['a.mp4', 'source']);
+    });
+    expect(pool.read('source', '1:2:a')).toBe(overlay);
+    await expect(pool.confirm('1:2:a', async () => {})).rejects.toThrow();
+    pool.releaseOwner('1:2:');
+    expect(pool.read('source', '1:2:a')).toBeUndefined();
+    expect(pool.read('source')).toBe(overlay);
+  });
+  it('确认期间取消、原片变化、过期回执均不能进入共享索引', async () => {
+    const pool = new Mp4PreviewRequests();
+    for (const id of ['a', 'b']) await pool.run(id, async () => pool.stage(id, id, id, overlay));
+    await expect(pool.confirm('a', async () => pool.release('a'))).rejects.toThrow();
+    await expect(pool.confirm('b', async () => { throw new Error('原片变化'); })).rejects.toThrow('原片变化');
+    pool.release('b');
+    await expect(pool.confirm('b', async () => {})).rejects.toThrow();
+    expect(pool.read('a')).toBeUndefined();
+    expect(pool.read('b')).toBeUndefined();
+  });
+  it('窗口失效只取消归属它的任务，迟到的生成结果不能用于试播', async () => {
+    const pool = new Mp4PreviewRequests();
+    const old = pool.run('1:2:a', async signal => {
+      await Promise.resolve();
+      expect(signal.aborted).toBe(true);
+      pool.stage('1:2:a', 'a.mp4', 'a', overlay);
+    });
+    const live = pool.run('1:3:b', async signal => { await Promise.resolve(); return signal.aborted; });
+    pool.releaseOwner('1:2:');
+    await expect(old).rejects.toThrow();
+    expect(await live).toBe(false);
+    expect(pool.read('a', '1:2:a')).toBeUndefined();
+  });
+  it('重启只接受已确认的新记录，旧文件不读取、不删除，版本和范围仍须匹配', async () => {
+    const dir = await caseDirectory(path.resolve('../videoCutTool_tmp/20261212-素材路径与预览修复'), 'cache-');
+    await writeSavedSeekIndex(dir, 'clip', overlay);
+    const v3 = path.join(dir, 'preview-seek-v3.bin'), v2 = path.join(dir, 'preview-seek-v2.bin');
+    expect(await readSavedSeekIndex(dir, 'clip', 2)).toEqual(overlay);
+    expect(await readSavedSeekIndex(dir, 'changed', 2)).toBeUndefined();
+    expect(await readSavedSeekIndex(dir, 'clip', 1)).toBeUndefined();
+    await fs.rename(v3, v2);
+    expect(await readSavedSeekIndex(dir, 'clip', 2)).toBeUndefined();
+    expect((await fs.stat(v2)).size).toBeGreaterThan(0);
+  });
   it('按任意字节范围读取虚拟标记及其前后的原片数据', async () => {
     const parent = path.resolve('../videoCutTool_tmp');
     await fs.mkdir(parent, { recursive: true });

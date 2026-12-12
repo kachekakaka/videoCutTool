@@ -8,6 +8,9 @@ const subscribe = <T>(channel: string, callback: (value: T) => void) => {
 };
 
 contextBridge.exposeInMainWorld('electronAPI', {
+  getStartupState: () => ipcRenderer.invoke('startup:state'),
+  onStartupChanged: callback => subscribe('startup:changed', callback),
+  answerRecovery: (id, choice) => ipcRenderer.invoke('startup:answer', id, choice),
   getPathForFile: async (file: File): Promise<string> => {
     const physical = webUtils.getPathForFile(file);
     if (!physical) throw new Error('无法获取拖入文件的物理路径');
@@ -28,11 +31,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   saveCompressionPlan: request => ipcRenderer.invoke('compress:savePlan', request),
   selectDirectory: (defaultPath?: string): Promise<string | null> => ipcRenderer.invoke('dialog:selectDirectory', defaultPath),
   probeMedia: (filePath: string): Promise<MediaMetadata> => ipcRenderer.invoke('media:probe', filePath),
-  probeBasic: (filePath: string): Promise<MediaMetadata> => ipcRenderer.invoke('media:probeBasic', filePath),
-  probeKeyframes: (filePath: string, id: string): Promise<number[]> => ipcRenderer.invoke('media:probeKeyframes', filePath, id),
+  probeBasic: (filePath, id) => ipcRenderer.invoke('media:probeBasic', filePath, id),
+  probeKeyframes: (filePath, id) => ipcRenderer.invoke('media:probeKeyframes', filePath, id),
   cancelKeyframes: id => ipcRenderer.invoke('media:cancelKeyframes', id),
-  adjacentFrame: (file, time, direction) => ipcRenderer.invoke('media:adjacentFrame', file, time, direction),
-  prepareSeekIndex: (file) => ipcRenderer.invoke('media:prepareSeekIndex', file),
+  adjacentFrame: (file, time, direction, id) => ipcRenderer.invoke('media:adjacentFrame', file, time, direction, id),
+  frameBounds: (file, time, id) => ipcRenderer.invoke('media:frameBounds', file, time, id),
+  prepareSeekIndex: (file, identity, id) => ipcRenderer.invoke('media:prepareSeekIndex', file, identity, id),
+  confirmSeekIndex: id => ipcRenderer.invoke('media:confirmSeekIndex', id),
+  releaseSeek: id => ipcRenderer.invoke('media:releaseSeek', id),
   preparePlayback: (file, convert, id) => ipcRenderer.invoke('media:preparePlayback', file, convert, id),
   cancelPlayback: id => ipcRenderer.invoke('media:cancelPlayback', id),
   releasePlayback: id => ipcRenderer.invoke('media:releasePlayback', id),

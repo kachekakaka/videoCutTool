@@ -55,6 +55,7 @@ describe('裁剪产物共用 cut 目录', () => {
     const root = await caseDirectory(base, 'preview-');
     const source = path.join(root, '原片.mp4'), directory = resolveOutputDirectory(source);
     await fs.promises.mkdir(directory);
+    await fs.promises.mkdir(path.join(root, 'data'));
     const config = new ConfigService(path.join(root, 'data'));
     const draft = new RetentionDraft(source, 6000); draft.addCut(2000); draft.addCut(4000);
     draft.setOutputMode('separate'); draft.exportPrecision = precision;
