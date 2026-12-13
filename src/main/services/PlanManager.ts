@@ -40,15 +40,13 @@ export class PlanManager {
     const indexes = prober.store;
     if (indexes) {
       const notifyIssues = () => { if (indexes.issues.length) this.listener?.({ issuesToAdd: [...indexes.issues] }); };
+      indexes.onIssuesChanged = () => this.listener?.({ issues: [...this.issues, ...indexes.issues] });
       // 初始化诊断单独补送，不让方案加载和保存等待索引目录。
       void indexes.ready.then(notifyIssues, notifyIssues);
     }
     this.engine.setPlanSaver?.(record => this.persist(record));
     this.engine.setPlanReader?.(id => this.records.get(id));
     this.engine.setQueueStateSaver?.(state => this.saveQueueState(state));
-    this.engine.setQueueStateListener?.(state => {
-      void this.saveQueueState(state).catch(err => console.warn('后台快照保存失败：', err));
-    });
   }
   setChangeListener(listener: (change: PlanChange) => void) { this.listener = listener; }
   private serial<T>(operation: () => Promise<T>): Promise<T> {
@@ -95,8 +93,9 @@ export class PlanManager {
       try {
         await fs.promises.writeFile(tmpFile, JSON.stringify(data, null, 2), 'utf8');
         await fs.promises.rename(tmpFile, this.queueStateFile);
-      } finally {
+      } catch (error) {
         await fs.promises.unlink(tmpFile).catch(() => {});
+        throw error;
       }
     });
   }

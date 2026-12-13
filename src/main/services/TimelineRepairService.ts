@@ -78,7 +78,7 @@ export async function repairToMp4(options: { source: string; output: string; ffm
     await publishOutput(carrier, output, signal);
     if (options.indexes?.store) {
       try {
-        const info = await probeFile(output, ffprobe), identity = await fileIdentityAsync(output);
+        const info = await probeFile(output, ffprobe, signal, 'output'), identity = await fileIdentityAsync(output);
         const points = timeline.video.flatMap((p, i) => { if (!streams.get(video.index)!.packets[i].key) return []; const time = frameTime(p.pts, `1/${REPAIR_CLOCK}`, info.origin); return [{ time, timeMs: timeMs(time) }]; });
         await options.indexes.store.publish(output, identity, 'frames', info, { version: 5, identity: `${ffprobe}:${identity}`, points });
       } catch (error) { throw new Error(`视频已无损保存至 ${output}，索引准备未完成：${String(error)}。已保存文件保留。`); }

@@ -19,7 +19,7 @@ export class ProcessingRuntime {
     this.maintenance.protect(this.config.getConfigPath(), this.config.getPlansDirectory());
     const settings = this.config.getConfig();
     this.indexes = new MediaIndexService(this.config.getDataDirectory(), this.maintenance, settings.ffprobePath);
-    this.engine = new MediaCuttingEngine(settings.ffmpegPath, undefined, undefined, this.maintenance);
+    this.engine = new MediaCuttingEngine(settings.ffmpegPath, undefined, undefined, this.maintenance, options.startupPolicy === 'restore');
     this.engine.updateTools(settings.ffmpegPath, settings.ffprobePath);
     this.engine.setInputProvider((file, signal) => this.indexes.prober.input(file, signal));
     this.plans = new PlanManager(this.config.getDataDirectory(), this.engine, this.indexes.prober, options.startupPolicy);

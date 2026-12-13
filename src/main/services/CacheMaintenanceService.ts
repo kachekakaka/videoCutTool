@@ -247,7 +247,6 @@ export class CacheMaintenanceService {
     void task.catch(error => this.report(file, error));
     return task;
   }
-  async releaseAsync(file: string): Promise<void> { await this.release(file); }
   async touch(file: string) {
     await this.serial(async () => { const root = this.root(path.dirname(file)), entry = root.entries.get(path.basename(file)); if (entry) { entry.used = this.now(); if (this.now() - (this.persisted.get(key(this.recordPath(root, entry)))?.time ?? 0) >= 30000) await this.save(root, entry); } });
   }
@@ -266,30 +265,41 @@ export class CacheMaintenanceService {
     await this.serial(async () => { const root = this.root(path.dirname(file)), entry = root.entries.get(path.basename(file)); if (entry) { entry.state = 'abandoned'; await this.save(root, entry); } });
     this.schedule();
   }
-  /** 废弃并同步执行物理清理，严格以目标目录 ENOENT 判定真实删除。 */
-  async abandonAndSweep(directory: string): Promise<boolean> {
-    const exists = await fs.promises.lstat(directory).then(() => true, (error: any) => { if (error.code === 'ENOENT') return false; throw error; });
-    if (!exists) return true;
-    // 执行器可能已经释放根；只重新取得已有根，绝不补建历史路径。
-    await this.serial(async () => {
-      const parent = path.dirname(directory);
-      if (!this.roots.has(key(parent))) {
-        await this.safePath(parent);
-        const identity = JSON.parse(await fs.promises.readFile(path.join(parent, marker), 'utf8'));
-        const root = await this.claim(parent, identity.id, true);
-        if (!root.owned) throw new Error('任务根由其他进程占用');
-        this.roots.set(key(parent), root);
+  /** 收尾期间保留创建时取得的引用，短等待不占用维护队列，也不触发历史根发现。 */
+  async finishTask(directory: string, stopped = false, published = false): Promise<boolean> {
+    const waits = stopped ? [50, 150, 400] : [];
+    const target = key(directory);
+    try {
+      for (let attempt = 0; ; attempt++) {
+        const result = await this.serial(async () => {
+          const root = this.root(path.dirname(directory));
+          const entry = root.entries.get(path.basename(directory));
+          if (!entry || entry.kind !== 'task') throw new Error('任务目录未登记');
+          if (this.blocked(directory, entry, 1)) {
+            this.report(directory, '目录受保护或仍被使用，未清理');
+            return false;
+          }
+          try {
+            await this.removeAsset(root, entry, published);
+            return true;
+          } catch (error: any) {
+            const busy = error.code === 'EBUSY' || error.code === 'EAGAIN';
+            if (busy && attempt < waits.length) return;
+            await this.deferRemoval(root, entry, error);
+            if (!busy) throw error;
+            return false;
+          }
+        });
+        if (result !== undefined) return result;
+        await new Promise(resolve => setTimeout(resolve, waits[attempt]));
       }
-    });
-    await this.abandon(directory);
-    const delays = [0, 50, 150, 400];
-    for (const delay of delays) {
-      if (delay > 0) await new Promise(r => setTimeout(r, delay));
-      await this.sweep();
-      const exists = await fs.promises.stat(directory).then(() => true, (err: any) => err.code === 'ENOENT' ? false : true);
-      if (!exists) return true;
+    } finally {
+      await this.serial(async () => {
+        const count = this.references.get(target) ?? 0;
+        if (count > 1) this.references.set(target, count - 1);
+        else this.references.delete(target);
+      });
     }
-    return false;
   }
   async allowTaskFile(directory: string, file: string) {
     await this.serial(async () => {
@@ -336,6 +346,54 @@ export class CacheMaintenanceService {
     this.sweepPromise = this.sweepOnce().catch(e => this.report(this.registryDirectory, e)).finally(() => { this.sweepPromise = undefined; });
     return this.sweepPromise;
   }
+  private blocked(file: string, entry: Entry, ownRefs = 0) {
+    if (this.guarded(file)) return 'protected';
+    if ((this.references.get(key(file)) ?? 0) > ownRefs || entry.children.some(alive)) return 'active';
+    if (entry.spawning) return 'delayed';
+  }
+  private async removeAsset(root: Root, entry: Entry, published = false) {
+    const file = path.join(root.directory, entry.name);
+    let removedBytes = 0;
+    await this.safePath(file); await this.safePath(this.recordPath(root, entry));
+    await this.assertOwner(root);
+    const disk = JSON.parse(await fs.promises.readFile(this.recordPath(root, entry), 'utf8'));
+    if (JSON.stringify(disk) !== this.persisted.get(key(this.recordPath(root, entry)))?.json) throw new Error('资产登记已变化');
+    const s = await fs.promises.lstat(file).catch((e: any) => { if (e.code === 'ENOENT') return null; throw e; });
+    if (s && published) throw new Error('索引暂存路径已重新出现，保留现场');
+    if (s && entry.kind === 'task') {
+      if (!s.isDirectory()) throw new Error('任务目录类型发生变化');
+      const files = await fs.promises.readdir(file);
+      for (const name of files) { const target = path.join(file, name); await this.safePath(target); const item = await fs.promises.lstat(target); if (protectedName.test(name) || this.guarded(target) || !Object.prototype.hasOwnProperty.call(entry.files, name) || !item.isFile() || item.isSymbolicLink()) throw new Error('任务目录含未登记或受保护内容'); }
+      const snapshots = new Map<string, Stamp>();
+      for (const name of files) snapshots.set(name, stamp(await fs.promises.stat(path.join(file, name))));
+      removedBytes = [...snapshots.values()].reduce((total, item) => total + item.size, 0);
+      for (const name of files) { const target = path.join(file, name); await this.safePath(target); if (!same(snapshots.get(name)!, stamp(await fs.promises.stat(target)))) throw new Error('中间文件已变化'); await fs.promises.unlink(target); }
+      await fs.promises.rmdir(file);
+      if (await fs.promises.lstat(file).catch((error: any) => { if (error.code !== 'ENOENT') throw error; })) throw new Error('任务目录仍然存在');
+    } else if (s) {
+      if (!s.isFile() || (entry.files[''] && !same(entry.files['']!, stamp(s)))) throw new Error('缓存身份发生变化');
+      await fs.promises.unlink(file);
+      removedBytes = s.size;
+    }
+    await fs.promises.unlink(this.recordPath(root, entry)); root.entries.delete(entry.name);
+    this.persisted.delete(key(this.recordPath(root, entry)));
+    return removedBytes;
+  }
+  private async deferRemoval(root: Root, entry: Entry, error: unknown) {
+    const file = path.join(root.directory, entry.name);
+    this.report(file, error);
+    const record = this.recordPath(root, entry);
+    try {
+      // 登记已被替换时保留原样，不用内存副本覆盖。
+      await this.safePath(record);
+      const disk = JSON.parse(await fs.promises.readFile(record, 'utf8'));
+      if (JSON.stringify(disk) !== this.persisted.get(key(record))?.json) return;
+      const failures = (entry.failures ?? 0) + 1;
+      const retry = this.now() + Math.min(hour, 30000 * 2 ** Math.min(failures, 7));
+      await this.save(root, { ...entry, failures, retry });
+      Object.assign(entry, { failures, retry });
+    } catch (reason) { this.report(file, reason); }
+  }
   private async sweepOnce() {
     await this.discoverRoots();
     const started = performance.now();
@@ -352,10 +410,9 @@ export class CacheMaintenanceService {
         const file = path.join(root.directory, entry.name), now = this.now();
         statistics.checked++;
         if (!root.entries.has(entry.name)) return;
-        if (this.guarded(file)) { statistics.protected++; return; }
-        if (this.references.has(key(file)) || entry.children.some(alive)) { statistics.active++; return; }
-        if (entry.spawning || (entry.retry ?? 0) > now) {
-          statistics.delayed++;
+        const blocked = this.blocked(file, entry);
+        if (blocked || (entry.retry ?? 0) > now) {
+          statistics[blocked ?? 'delayed']++;
           if (entry.spawning && !this.issues.some(issue => issue.path === file)) this.report(file, '媒体进程登记未闭环，不能确认无人使用');
           return;
         }
@@ -365,34 +422,10 @@ export class CacheMaintenanceService {
           if (now - entry.released < policy.grace || (now - entry.used < policy.ttl && total.bytes <= policy.bytes && total.count <= policy.count)) { statistics.delayed++; return; }
         }
         try {
-          let removedBytes = 0;
-          await this.safePath(file); await this.safePath(this.recordPath(root, entry));
-          await this.safePath(path.join(root.directory, lockName)); await this.safePath(path.join(root.directory, marker));
-          const owner = JSON.parse(await fs.promises.readFile(path.join(root.directory, lockName), 'utf8'));
-          const identity = JSON.parse(await fs.promises.readFile(path.join(root.directory, marker), 'utf8'));
-          if (owner.token !== root.token || identity.id !== root.id) throw new Error('受控根所有权发生变化');
-          const disk = JSON.parse(await fs.promises.readFile(this.recordPath(root, entry), 'utf8'));
-          if (JSON.stringify(disk) !== this.persisted.get(key(this.recordPath(root, entry)))?.json) throw new Error('资产登记已变化');
-          const s = await fs.promises.lstat(file).catch((e: any) => { if (e.code === 'ENOENT') return null; throw e; });
-          if (s && entry.kind === 'task') {
-            if (!s.isDirectory()) throw new Error('任务目录类型发生变化');
-            const files = await fs.promises.readdir(file);
-            for (const name of files) { const target = path.join(file, name); await this.safePath(target); const item = await fs.promises.lstat(target); if (protectedName.test(name) || this.guarded(target) || !Object.prototype.hasOwnProperty.call(entry.files, name) || !item.isFile() || item.isSymbolicLink()) throw new Error('任务目录含未登记或受保护内容'); }
-            const snapshots = new Map<string, Stamp>();
-            for (const name of files) snapshots.set(name, stamp(await fs.promises.stat(path.join(file, name))));
-            removedBytes = [...snapshots.values()].reduce((total, item) => total + item.size, 0);
-            for (const name of files) { const target = path.join(file, name); await this.safePath(target); if (!same(snapshots.get(name)!, stamp(await fs.promises.stat(target)))) throw new Error('中间文件已变化'); await fs.promises.unlink(target); }
-            await fs.promises.rmdir(file);
-          } else if (s) {
-            if (!s.isFile() || (entry.files[''] && !same(entry.files['']!, stamp(s)))) throw new Error('缓存身份发生变化');
-            await fs.promises.unlink(file);
-            removedBytes = s.size;
-          }
-          await fs.promises.unlink(this.recordPath(root, entry)); root.entries.delete(entry.name);
-          this.persisted.delete(key(this.recordPath(root, entry)));
+          const removedBytes = await this.removeAsset(root, entry);
           statistics.deleted++; statistics.logicalBytes += removedBytes;
           const total = totals.get(entry.kind); if (total) { total.bytes -= entry.files['']?.size ?? 0; total.count--; }
-        } catch (e) { statistics.errors++; entry.failures = (entry.failures ?? 0) + 1; entry.retry = now + Math.min(hour, 30000 * 2 ** Math.min(entry.failures, 7)); this.report(file, e); await this.save(root, entry).catch(error => this.report(file, error)); }
+        } catch (e) { statistics.errors++; await this.deferRemoval(root, entry, e); }
       });
     }
     await this.serial(async () => { for (const root of this.roots.values()) await this.releaseIdle(root); });

@@ -50,6 +50,13 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
   const [confirmCancelAll, setConfirmCancelAll] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
   const [retryingSave, setRetryingSave] = useState(false);
+  const previousFailure = React.useRef(engine.storageError);
+  useEffect(() => {
+    if (previousFailure.current && !engine.storageError) {
+      setNotice('保存已恢复，队列按原设置继续。');
+    }
+    previousFailure.current = engine.storageError;
+  }, [engine.storageError]);
 
   function clearSelection() { setSelectedIds([]); anchor.current = null; }
   function setFilter(next: PlanFilter) {
@@ -192,15 +199,9 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
   const handleRetrySave = async () => {
     const api = window.electronAPI;
     if (!api || retryingSave) return;
-    const pending = engine.pendingResultMessage;
     setRetryingSave(true);
     try {
       await api.retryPendingWrites();
-      const saved = pending?.replace(/。结果已保留，请重试保存$/, '。导出结果已保存') ?? '保存成功';
-      setNotice(current => {
-        if (pending && current.includes(pending)) return current.replace(pending, () => saved);
-        return current === notice ? saved : current;
-      });
     } catch (error) {
       setNotice(String(error));
     } finally {
@@ -271,8 +272,11 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
         {(notice || error || engine.storageError || pendingResult || retryingSave) && (
           <div role="status" className="space-y-1.5 p-3 rounded-xl bg-amber-500/10 text-amber-200 text-xs break-words">
             {engine.storageError && <p>{engine.storageError}</p>}
-            {pendingResult && !notice.includes(pendingResult) && <p>{pendingResult}</p>}
-            {notice && <p>{notice}</p>}
+            {engine.saveRetry === 'retrying' && <p>{retryingSave ? '正在保存' : '正在自动补存'}，保存成功后会按原设置继续。已生成的成品不会重新导出。</p>}
+            {engine.saveRetry === 'manual' && <p>请检查文件占用、可用空间或写入权限，然后重试保存。</p>}
+            {pendingResult && !notice.includes(pendingResult) && <p>{engine.saveRetry === 'retrying'
+              ? pendingResult.replace('请重试保存', '正在补存') : pendingResult}</p>}
+            {notice && <p>{engine.saveRetry === 'retrying' ? notice.replace('请重试保存', '正在补存') : notice}</p>}
             {!!resultDetails.length && <details><summary>查看跳过和失败原因（{resultDetails.length}）</summary><p className="max-h-48 overflow-auto whitespace-pre-line">{resultDetails.join('\n')}</p></details>}
             {error && <p>{error}</p>}
             {(engine.storageError || retryingSave) && (
@@ -867,7 +871,7 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
                   </span>
                 </p>
                 <p className="text-[11px] text-zinc-400 leading-normal">
-                  系统将安全终止 FFmpeg 转码子进程并彻底删除未完成的临时资产，该方案将恢复为待执行状态（ready），不会被标记为执行失败。
+                  停止后会清理本次的临时文件。清理完成后方案回到待执行，未清完会标为失败。已生成的完整成品会保留。
                 </p>
               </div>
             </div>
@@ -916,7 +920,7 @@ export const PlansPage: React.FC<PlansPageProps> = ({ onLoadPlanIntoCutter }) =>
                   正在提交的批次将停止接收剩余方案，运行中的导出会停止，排队与优先任务将移出队列。
                 </p>
                 <p className="text-[11px] text-zinc-400 leading-normal">
-                  所有未完成任务将安全清理临时切片并恢复为待执行状态；已完成导出并生成成片的任务将受到完好保护，不会被重置。
+                  排队方案会退回待执行。当前导出停止后，临时文件未清完会标为失败。已生成的完整成品和已有结果会保留。
                 </p>
               </div>
             </div>

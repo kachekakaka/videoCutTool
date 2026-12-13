@@ -13,6 +13,9 @@ export class MediaIndexService {
     this.store = new MediaIndexStore(dataDirectory, maintenance);
     this.streams = new StreamPlaybackIndexService(this.store, maintenance, tool);
     this.prober = new KeyframeProber(this.store, this.streams, maintenance, tool);
-    setMediaIndexLookup(async file => { const record = await this.store.find(file); return record?.usable ? record.info : undefined; });
+    setMediaIndexLookup(async (file, recheck) => {
+      const { record, uncertain } = await this.store.resolve(file, recheck);
+      return uncertain ? 'unknown' : record?.usable ? record.info : undefined;
+    });
   }
 }

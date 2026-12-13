@@ -230,7 +230,7 @@ export interface CutResult {
   resolvedEncoder?: 'cpu' | 'nvenc' | 'qsv';
 }
 
-export interface PlanChange { record?: PlanRecord; deletedId?: string; issuesToAdd?: string[] }
+export interface PlanChange { record?: PlanRecord; deletedId?: string; issuesToAdd?: string[]; issues?: string[] }
 export type ExecutionStage = 'preparing' | 'normalizing' | 'cutting' | 'merging' | 'encoding' | 'verifying' | 'publishing' | 'saving' | 'failed';
 export interface ExecutionProgress {
   planId: string;
@@ -250,6 +250,7 @@ export interface EngineState {
   queuePaused: boolean;
   priorityPlanId: string | null;
   storageError: string | null;
+  saveRetry?: 'retrying' | 'manual';
   pendingResultMessage?: string;
   progress: ExecutionProgress | null;
 }

@@ -206,6 +206,23 @@ describe('导出原片版本贯穿准备与发布', () => {
       expect((await fs.promises.readdir(path.join(resolveOutputDirectory(f.source,false),'videoCutTool_tmp/slices/managed'))).filter(name => name.startsWith('asset_'))).toEqual([]);
     } finally { await f.close(); }
   });
+  it('中间片和成品直接探测，实际音轨不匹配时仍拒绝发布', async () => {
+    const f = await queuedFixture();
+    try {
+      f.probe.mockImplementation(async (file, _tool, _signal, mode) => {
+        if (file === f.source) return f.info;
+        if (mode !== 'output') throw new Error('中间片不应查历史索引');
+        return path.basename(file).startsWith('encoded_') ? {
+          ...f.info, streams: [...f.info.streams, { index: 1, type: 'audio', codec: 'aac', attachedPicture: false, default: true }],
+        } : f.info;
+      });
+      const result = await f.submit();
+      expect(result.status).toBe('failed');
+      expect(result.error).toContain('导出音轨');
+      expect(result.outputPaths).toEqual([]);
+    } finally { await f.close(); }
+  });
+
   it('未确认来源时不启动媒体准备', async () => {
     const f = await queuedFixture(); delete f.record.sourceIdentity;
     try {

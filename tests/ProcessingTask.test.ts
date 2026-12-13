@@ -36,6 +36,8 @@ describe('公共任务完成与存储故障边界', () => {
       expect(x.runtime.engine.getExecutionSnapshot(result.taskId!).outputPaths).toEqual([x.output]);
       x.service.cancel(); expect(x.runtime.engine.getExecutionSnapshot(result.taskId!).completedPersisted).toBe(true);
       expect(x.execute.mock.calls[0][0].plan.requestedOutputPath).toBe(x.output);
+      // 命令行剪切的准备入口已复查异常记录，正式执行沿用同一次判断。
+      expect(x.runtime.indexes.prober.probe).toHaveBeenCalledWith(x.record.sourcePath, expect.any(AbortSignal), false);
     } finally { await x.runtime.close(); }
   });
   it.each(['submit', 'start', 'final'])('%s 保存故障立即结束、不重做，发布后保留路径', async stage => {

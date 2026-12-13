@@ -6,6 +6,8 @@ import { MediaIndexStore, MediaIndexRecord } from '../src/main/services/MediaInd
 import { CacheMaintenanceService } from '../src/main/services/CacheMaintenanceService';
 import { fileIdentityAsync, ProbedFile } from '../src/main/services/MediaTools';
 import { readMp4Keyframes } from '../src/main/services/Mp4Index';
+import { StreamPlaybackIndexService } from '../src/main/services/StreamPlaybackIndexService';
+import { createOutputWorkspace } from '../src/main/services/OutputTaskWorkspace';
 import { caseDirectory } from './caseDirectory';
 
 const managers: CacheMaintenanceService[] = [];
@@ -34,6 +36,55 @@ async function seed(x: Awaited<ReturnType<typeof setup>>, payload?: string) {
 }
 
 describe('共享索引异常不退回重复扫描', () => {
+  it('索引发布、最后引用释放和任务收尾均不读取历史登记或触碰无关根锁', async () => {
+    const { source, identity, directory, store, maintenance } = await setup();
+    const streams = new StreamPlaybackIndexService(store, maintenance);
+    const roots = ['历史甲', '历史乙'].map(name => path.join(directory, name, 'slices', 'managed'));
+    for (const root of roots) await (await maintenance.acquireOutputRoot(root))();
+    await maintenance.discover();
+    const reads = vi.spyOn(fs.promises, 'readFile');
+    const writes = vi.spyOn(fs.promises, 'writeFile');
+    const removals = vi.spyOn(fs.promises, 'unlink');
+    const unrelated = (file: unknown) => roots.includes(path.dirname(String(file))) && path.basename(String(file)) === '.vct-owner.json';
+    try {
+      await store.publish(source, identity, 'stream', info, {
+        version: 1, container: 'mpegts', identity, info, durationMs: 1000, originUs: 0, baseMs: 0,
+        frames: [0], keys: [{ pts: 0, position: 0 }], size: 1,
+      });
+      const lease = await streams.acquire(source, 'mpegts', new AbortController().signal);
+      expect(lease.job.complete).toBe(true);
+      lease.release();
+      await lease.job.done;
+      for (const stopped of [false, true]) {
+        const controller = new AbortController();
+        const task = await createOutputWorkspace(path.join(directory, '输出'), maintenance, controller.signal);
+        if (stopped) controller.abort();
+        const closing = task.close();
+        expect(task.close()).toBe(closing);
+        expect(await closing).toBe(true);
+      }
+      // 覆盖全局维护的 250 毫秒延迟，避免只查同步调用漏掉迟来的扫描。
+      await new Promise(resolve => setTimeout(resolve, 350));
+      expect(reads.mock.calls.filter(([file]) => path.dirname(String(file)) === maintenance.registryDirectory)).toHaveLength(0);
+      expect(writes.mock.calls.filter(([file]) => unrelated(file))).toHaveLength(0);
+      expect(removals.mock.calls.filter(([file]) => unrelated(file))).toHaveLength(0);
+    } finally { await streams.shutdown(); }
+  });
+
+  it('记录的源版本明确但摘要损坏时，其他未建索引的原片仍能正常分析', async () => {
+    const x = await setup(), invalid = await seed(x, '{}');
+    const file = path.join(invalid.directory, 'record.json');
+    await fs.promises.writeFile(file, JSON.stringify({ ...invalid.record, info: {} }));
+    const store = new MediaIndexStore(x.data, x.maintenance);
+    const other = path.join(x.directory, 'other.mp4');
+    await fs.promises.writeFile(other, '其他原片');
+    await expect(store.find(x.source)).rejects.toThrow('索引摘要无效');
+    expect(await store.find(other)).toBeUndefined();
+    await fs.promises.writeFile(file, JSON.stringify(invalid.record));
+    expect((await store.find(x.source, true))?.id).toBe(invalid.record.id);
+    expect(store.issues).toEqual([]);
+  });
+
   it('同一父目录下的两个数据目录独立暂存并发布索引', async () => {
     const x = await setup();
     const otherSource = path.join(x.directory, 'other.mp4');
@@ -152,6 +203,55 @@ describe('共享索引异常不退回重复扫描', () => {
     await expect(restarted.publish(other, await fileIdentityAsync(other), 'frames', info, {})).rejects.toThrow(/无法确认/);
     expect(await fs.promises.readFile(path.join(broken, 'record.json'), 'utf8')).toBe('{损坏记录');
   });
+  it('只在未命中的打开请求复查异常记录，并发共享一次读取，修复后无需重启', async () => {
+    const x = await setup(), valid = await seed(x, '{}');
+    const other = path.join(x.directory, 'other.mp4');
+    await fs.promises.writeFile(other, '另一份');
+    const identity = await fileIdentityAsync(other);
+    const broken = await seed({ ...x, source: other, identity }, '{}');
+    const file = path.join(broken.directory, 'record.json');
+    await fs.promises.writeFile(file, '{');
+    const store = new MediaIndexStore(x.data, x.maintenance);
+    await store.ready;
+    const read = fs.promises.readFile;
+    let reads = 0;
+    vi.spyOn(fs.promises, 'readFile').mockImplementation(async (input, options) => {
+      if (input === file) { reads++; await new Promise(resolve => setTimeout(resolve, 20)); }
+      return read(input, options as any);
+    });
+    expect((await store.find(x.source, true))?.id).toBe(valid.record.id);
+    expect(reads).toBe(0);
+    const requests = await Promise.all([store.resolve(other, true), store.resolve(other, true)]);
+    expect(requests.every(result => result.uncertain && !result.record)).toBe(true);
+    await store.resolve(other);
+    await expect(store.find(other)).rejects.toThrow('无法确认');
+    expect(reads).toBe(1);
+    expect(fs.readFileSync(file, 'utf8')).toBe('{');
+    await fs.promises.writeFile(file, JSON.stringify(broken.record));
+    const changed = vi.fn();
+    store.onIssuesChanged = changed;
+    expect((await store.find(other, true))?.id).toBe(broken.record.id);
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(store.issues).toHaveLength(0);
+    expect(reads).toBe(2);
+  });
+
+  it('异常记录恢复后若发现重复，只停止对应版本的复用', async () => {
+    const x = await setup();
+    await seed(x, '{}');
+    const second = await seed(x, '{}');
+    const file = path.join(second.directory, 'record.json');
+    await fs.promises.writeFile(file, '{');
+    const other = path.join(x.directory, 'other.mp4');
+    await fs.promises.writeFile(other, '另一份');
+    const store = new MediaIndexStore(x.data, x.maintenance);
+    await store.ready;
+    await fs.promises.writeFile(file, JSON.stringify(second.record));
+    expect(await store.find(other, true)).toBeUndefined();
+    await expect(store.find(x.source)).rejects.toThrow('多个完整索引');
+    expect(store.issues).toEqual([expect.stringContaining('重复源版本')]);
+  });
+
   it('数据损坏时保留原文件并给出可理解错误，不产生新索引', async () => {
     const x = await setup(), seeded = await seed(x, '{损坏数据');
     const restarted = new MediaIndexStore(x.data, x.maintenance), record = await restarted.find(x.source);

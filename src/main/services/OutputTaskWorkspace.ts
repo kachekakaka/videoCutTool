@@ -18,7 +18,8 @@ async function checkDirectory(directory: string, create: boolean) {
   }
 }
 
-export async function createOutputWorkspace(destination: string, maintenance: CacheMaintenanceService, signal?: AbortSignal) {
+export type CloseWorkspace = () => Promise<boolean>;
+export async function createOutputWorkspace(destination: string, maintenance: CacheMaintenanceService, signal?: AbortSignal, onCreated?: (close: CloseWorkspace) => void) {
   const check = () => { if (signal?.aborted) throw abortError(); };
   check();
   await checkDirectory(destination, true);
@@ -30,26 +31,22 @@ export async function createOutputWorkspace(destination: string, maintenance: Ca
   }
   const releaseRoot = await maintenance.acquireOutputRoot(root);
   let directory: string | undefined;
-  let closed = false;
-  const close = async () => {
-    if (closed) return;
-    closed = true;
-    try {
-      if (directory) {
-        try { await maintenance.abandon(directory); }
-        finally { await maintenance.release(directory); }
-        await maintenance.sweep();
-      }
-    } finally { await releaseRoot(); }
-  };
+  let closing: Promise<boolean> | undefined;
+  const close = () => closing ??= (async () => {
+    try { return directory ? await maintenance.finishTask(directory, signal?.aborted) : true; }
+    finally { await releaseRoot(); }
+  })();
   try {
     check();
     directory = await maintenance.create(root, 'task', '');
+    onCreated?.(close);
+    check();
     const probe = path.join(directory, 'probe.bin'), linked = path.join(directory, 'probe-link.bin');
     await maintenance.allowTaskFile(directory, probe);
     await maintenance.allowTaskFile(directory, linked);
     await fs.promises.writeFile(probe, 'probe', { flag: 'wx' });
     await publishOutput(probe, linked, signal);
+    check();
     await fs.promises.unlink(linked); await fs.promises.unlink(probe);
     check();
     return { directory, close };

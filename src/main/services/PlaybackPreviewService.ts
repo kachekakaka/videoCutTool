@@ -44,7 +44,7 @@ export class PlaybackPreviewService {
             const matches = [...chunk.matchAll(/out_time_us=(\d+)/g)]; const last = matches.at(-1); if (last) progress({ requestId: id, percent: Math.min(99, Number(last[1]) / (info.durationMs * 10)), message: convert ? '正在生成兼容预览' : '正在改封装预览' });
           } }));
         }
-        const preview = await probeFile(checked, this.ffprobe, signal);
+        const preview = await probeFile(checked, this.ffprobe, signal, 'output');
         if (Math.abs(preview.durationMs - info.durationMs) > Math.max(250, 2000 / info.fps)) throw new Error('兼容预览时长与原片不一致，无法保证切点对应');
         if (fileIdentity(video) !== identity) throw new Error('原视频已变更，请重新载入');
         const sourceStart = await presentationStart(video, info, this.ffprobe, signal), previewStart = await presentationStart(checked, preview, this.ffprobe, signal);

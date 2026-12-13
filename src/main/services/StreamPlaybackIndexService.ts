@@ -136,24 +136,24 @@ export class StreamPlaybackIndexService {
       current.refs--;
       if (!current.refs) {
         current.controller.abort();
-        void current.done.finally(() => { if (this.jobs.get(identity) === current) this.jobs.delete(identity); this.maintenance.schedule(); });
+        void current.done.finally(() => { if (this.jobs.get(identity) === current) this.jobs.delete(identity); });
       }
     };
     signal.addEventListener('abort', release, { once: true });
     try { await current.ready; if (signal.aborted || current.controller.signal.aborted) throw abortError(); return { job: current, release }; }
     catch (error) { release(); throw error; }
   }
-  private async restore(job: IndexJob, container: StreamContainer) {
+  private async restore(job: IndexJob, container: StreamContainer, recheck = false) {
     const began = performance.now();
     try {
-      const saved = await this.store?.find(job.file);
+      const saved = await this.store?.find(job.file, recheck);
       if (!saved) return false;
       const d = await this.store!.read<IndexData>(saved, d => saved.kind === 'stream' && d.identity === job.identity && d.container === container && saved.usable === !d.discontinuity && JSON.stringify(d.info) === JSON.stringify(saved.info) && this.valid(d));
       job.data = d; job.complete = true; job.progress = 100; job.revision++; return true;
     } finally { job.timings.restoreMs += performance.now() - began; }
   }
   private async prepare(job: IndexJob, container: StreamContainer, tool: string) {
-    if (await this.restore(job, container)) return;
+    if (await this.restore(job, container, true)) return;
     const began = performance.now();
     const json = JSON.parse(await runMediaTool(tool, ['-v', 'error', '-probesize', '1048576', '-analyzeduration', '1000000', '-read_intervals', '%+#128', '-show_streams', '-show_format', '-show_packets', '-show_entries', 'packet=stream_index,pts_time,dts_time,duration_time,pos,flags:format=format_name,start_time:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,sample_aspect_ratio,time_base,sample_rate:stream_disposition=attached_pic,default:stream_tags=language', '-of', 'json', job.file], { signal: job.controller.signal, timeoutMs: 30000 }));
     const streams = json.streams ?? [], videos = streams.filter((s: any) => s.codec_type === 'video' && !s.disposition?.attached_pic), audios = streams.filter((s: any) => s.codec_type === 'audio');

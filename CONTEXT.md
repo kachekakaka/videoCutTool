@@ -79,7 +79,7 @@
 避免：视频副本、整片播放缓存。
 
 ### Data Directory
-用户选定的持久数据目录，与程序目录及运行缓存分开；具体资产归属见[数据与产物归属](docs/架构.md#数据与产物归属)。
+用户选定的持久数据目录。[桌面应用](docs/功能规格.md#工作目录与配置恢复)允许选用程序目录，[CLI](docs/CLI.md#取消数据与并发)须使用独立目录。持久数据、程序文件与运行缓存的管理边界见[数据与产物归属](docs/架构.md#数据与产物归属)。
 避免：Workspace folder、cache dir、project folder。
 
 ### Application Configuration
@@ -98,7 +98,7 @@ Data Directory 中的运行配置，管理工具、执行与通知等设置；�
 避免：Run state、task progress、finish flag。
 
 ### Execution Progress
-单次执行的当前处理阶段与整项完成比例，属于临时运行信息，不持久化；方案中心展示文案见[界面与范围边界](docs/功能规格.md#界面与范围边界)。
+单次执行的当前处理阶段与整项完成比例，属于临时运行信息，不持久化。展示文案见[方案中心](docs/功能规格.md#方案中心)。
 避免：Preview progress、segment progress、elapsed-time ratio。
 
 ### Compression Preset

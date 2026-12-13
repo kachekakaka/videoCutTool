@@ -104,14 +104,15 @@ export interface ProbedFile {
 }
 const basicJobs = new Map<string, SharedJob<ProbedFile>>();
 const basicCache = new Map<string, { time: number; value: ProbedFile }>();
-let indexLookup: ((file: string) => Promise<ProbedFile | undefined>) | undefined;
+let indexLookup: ((file: string, recheck: boolean) => Promise<ProbedFile | 'unknown' | undefined>) | undefined;
 export function setMediaIndexLookup(lookup: typeof indexLookup) { indexLookup = lookup; }
-export async function probeFile(file: string, ffprobe: string, signal?: AbortSignal): Promise<ProbedFile> {
+export async function probeFile(file: string, ffprobe: string, signal?: AbortSignal, mode: 'open' | 'reuse' | 'output' = 'reuse'): Promise<ProbedFile> {
   if (closing || signal?.aborted) throw abortError();
-  const indexed = await indexLookup?.(file);
+  const indexed = mode === 'output' ? undefined : await indexLookup?.(file, mode === 'open');
   if (closing || signal?.aborted) throw abortError();
-  if (indexed) return structuredClone(indexed);
-  const key = `${ffprobe}:${await fileIdentityAsync(file)}`;
+  if (indexed && indexed !== 'unknown') return structuredClone(indexed);
+  const limited = indexed === 'unknown';
+  const key = `${limited ? 'limited:' : ''}${ffprobe}:${await fileIdentityAsync(file)}`;
   if (signal?.aborted) throw abortError();
   const cached = basicCache.get(key);
   if (cached && Date.now() - cached.time < 30000) return structuredClone(cached.value);
@@ -119,7 +120,7 @@ export async function probeFile(file: string, ffprobe: string, signal?: AbortSig
   if (!job || job.controller.signal.aborted) {
     const controller = new AbortController();
     const created: SharedJob<ProbedFile> = { controller, consumers: new Set(), promise: Promise.resolve(null as any) };
-    created.promise = probeUncached(file, ffprobe, controller.signal).then(value => {
+    created.promise = probeUncached(file, ffprobe, controller.signal, limited).then(value => {
       if (!controller.signal.aborted) {
         basicCache.set(key, { time: Date.now(), value });
         if (basicCache.size > 64) basicCache.delete(basicCache.keys().next().value!);
@@ -131,7 +132,7 @@ export async function probeFile(file: string, ffprobe: string, signal?: AbortSig
   return structuredClone(await consumeJob(job, signal));
 }
 export function clearProbeCache() { basicCache.clear(); }
-async function probeUncached(file: string, ffprobe: string, signal?: AbortSignal): Promise<ProbedFile> {
+async function probeUncached(file: string, ffprobe: string, signal: AbortSignal, limited: boolean): Promise<ProbedFile> {
   const data = JSON.parse(await runMediaTool(ffprobe, ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', file], { signal, timeoutMs: 30000 }));
   const rawStreams = data.streams || [];
   const video = rawStreams.find((stream: any) => stream.codec_type === 'video' && !stream.disposition?.attached_pic);
@@ -141,6 +142,7 @@ async function probeUncached(file: string, ffprobe: string, signal?: AbortSignal
   // FLV 的 duration 可能是末尾绝对时间戳，也可能来自元数据，不能直接减去起点。
   // 非零起点时以实际音视频包的结束时间为准，与关键帧及播放预览统一到同一时间轴。
   if (startTime !== 0 && ['flv', 'live_flv'].includes(data.format?.format_name)) {
+    if (limited) throw new Error('索引归属尚未确认，无法安全计算 FLV 时长，未重新扫描原片。请检查索引后重试');
     const streams = new Set<number>(rawStreams
       .filter((stream: any) => (stream.codec_type === 'video' && !stream.disposition?.attached_pic) || stream.codec_type === 'audio')
       .map((stream: any) => stream.index));

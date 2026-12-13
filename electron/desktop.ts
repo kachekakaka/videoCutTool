@@ -262,15 +262,8 @@ function createWindow() {
     scanRequests.forEach(request => request.controller.abort());
     compressionChecks.forEach(controller => controller.abort());
   });
-  mainWindow.on('close', (event) => {
-    if (!quitting && repairRequests.size) {
-      const answer = dialog.showMessageBoxSync(mainWindow!, { type: 'question', title: '退出应用', message: '正在修复视频，退出会中断修复并回收临时文件。原片和已保存方案保持不变。', buttons: ['继续修复', '中断并退出'], defaultId: 0, cancelId: 0 });
-      if (answer === 0) { event.preventDefault(); return; }
-    }
-    if (!quitting && cuttingEngine?.getState().activePlanId) {
-      const answer = dialog.showMessageBoxSync(mainWindow!, { type: 'question', title: '退出应用', message: '正在导出视频，退出会中断当前任务。下次启动可在方案中心重试。', buttons: ['继续导出', '中断并退出'], defaultId: 0, cancelId: 0 });
-      if (answer === 0) event.preventDefault();
-    }
+  mainWindow.on('close', event => {
+    if (!quitting && !confirmExit()) event.preventDefault();
   });
 
   // 页面生命周期监听先就位，再开始首次导航。
@@ -373,7 +366,7 @@ handle('media:probeKeyframes', async (event, filePath: string, id: string) => {
   const promise = (async () => {
     const file = await files.check(filePath);
     checkCanceled(`scan:${key}`);
-    const metadata = await prober.probe(file, controller.signal);
+    const metadata = await prober.probe(file, controller.signal, false);
     return { filePath: metadata.filePath, sourceIdentity: metadata.sourceIdentity, keyframes: metadata.keyframes };
   })().finally(() => scanRequests.delete(key));
   scanRequests.set(key, { controller, promise }); return promise;
@@ -385,7 +378,8 @@ handlePreview('media:frameBounds', (_event, page, input: string, time: number, i
   withPreviewRequest(page, input, id, (file, signal) => prober.frameBounds(file, time, signal)));
 const previewIndexWrites = new Map<string, Promise<void>>();
 async function indexDirectory(file: string, identity: string) {
-  const record = await prober.store.find(file);
+  const { record, uncertain } = await prober.store.resolve(file);
+  if (uncertain) return null;
   return record?.identity === identity && record.kind === 'frames' && record.usable
     ? path.join(prober.store.directory, record.id) : undefined;
 }
@@ -399,7 +393,7 @@ function savePreviewIndexInBackground(file: string, identity: string, index: Mp4
   const write = (async () => {
     if (await fileIdentityAsync(file) !== identity) return;
     let directory = await indexDirectory(file, identity);
-    if (!directory) {
+    if (directory === undefined) {
       await prober.probeKeyframes(file);
       directory = await indexDirectory(file, identity);
     }
@@ -856,9 +850,32 @@ app.on('window-all-closed', () => {
 });
 
 let quitting = false;
+let exitConfirmed = false;
+function confirmExit() {
+  if (exitConfirmed) return true;
+  const warnings: string[] = [];
+  if (repairRequests.size) warnings.push('正在修复视频，退出会中断修复。原片和已保存方案保持不变。');
+  if (cuttingEngine?.getActivePlanId()) warnings.push('正在导出视频，退出会中断当前任务。下次启动可在方案中心重试。');
+  const pending = cuttingEngine?.pendingWriteSummary();
+  if (pending) warnings.push(pending);
+  if (warnings.length) {
+    const options: Electron.MessageBoxSyncOptions = {
+      type: 'warning', title: '退出应用', message: pending ? '仍有未保存的方案或队列更改' : '任务尚未结束',
+      detail: warnings.join('\n'), buttons: ['留在应用', '仍然退出'], defaultId: 0, cancelId: 0,
+    };
+    const answer = mainWindow && !mainWindow.isDestroyed()
+      ? dialog.showMessageBoxSync(mainWindow, options) : dialog.showMessageBoxSync(options);
+    if (answer !== 1) return false;
+  }
+  exitConfirmed = true;
+  cuttingEngine?.beginShutdown();
+  return true;
+}
 app.on('before-quit', event => {
   if (quitting) return;
-  event.preventDefault(); quitting = true;
+  event.preventDefault();
+  if (!confirmExit()) return;
+  quitting = true;
   answerRecovery?.('exit');
   previewRequests.releaseOwner('');
   void (async () => {

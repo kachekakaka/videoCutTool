@@ -24,7 +24,7 @@ export const AppDataProvider: React.FC<React.PropsWithChildren> = ({ children })
       let records = result.records, nextIssues = result.issues;
       for (const change of journal.current || []) {
         records = applyChange(records, change);
-        nextIssues = addIssues(nextIssues, change.issuesToAdd);
+        nextIssues = change.issues ?? addIssues(nextIssues, change.issuesToAdd);
       }
       setPlans(records); setIssues(nextIssues); setError('');
     }).catch(error => { setError(String(error)); }).finally(() => { journal.current = null; refreshTask.current = null; setLoading(false); });
@@ -37,7 +37,8 @@ export const AppDataProvider: React.FC<React.PropsWithChildren> = ({ children })
     const offPlans = api.onPlanChanged(change => {
       journal.current?.push(change);
       if (change.record || change.deletedId) setPlans(previous => applyChange(previous, change));
-      if (change.issuesToAdd?.length) setIssues(previous => addIssues(previous, change.issuesToAdd));
+      if (change.issues) setIssues(change.issues);
+      else if (change.issuesToAdd?.length) setIssues(previous => addIssues(previous, change.issuesToAdd));
     });
     const offEngine = api.onEngineStateChanged(next => { engineChanged = true; setEngine(next); });
     void api.getConfig().then(next => { if (alive && !configChanged) setConfig(next); }).catch(error => setError(String(error)));
