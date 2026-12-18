@@ -19,6 +19,8 @@ import { publishOutput, removePublished } from './OutputPublisher';
 
 type Encoder = 'cpu' | 'nvenc' | 'qsv';
 type CutPacket = { pts_time?: string; dts_time?: string; flags?: string; data_hash?: string };
+const packetMicroseconds = (value?: string) => value && Number.isFinite(Number(value)) ? BigInt(Math.round(Number(value) * 1e6)) : undefined;
+const nearWindow = (us: bigint) => `${formatMicroseconds(us > 1000000n ? us - 1000000n : 0n)}%${formatMicroseconds(us + 1000000n)}`;
 type InputProvider = KeyframeProber['input'];
 type PreparedSource = Readonly<{ identity: string; info: ProbedFile }>;
 type PlanExecutionData = Readonly<{
@@ -928,14 +930,14 @@ class PlanExecution {
     const originUs = ceilMicroseconds(info.origin);
     // 音频可能比首幅视频更早；保留片头时以首幅视频核验关键帧，不能把公共零点当作视频包。
     const targetUs = originUs + (startUs === 0n && !segment.seekTime ? ceilMicroseconds(millisecondsTime(info.videoStartMs)) : startUs);
-    // 只在执行裁剪时读取切点附近的包；用关键帧 DTS 定位，避免 B 帧导致退到前一个 GOP。
-    const interval = `${formatMicroseconds(targetUs > 1000000n ? targetUs - 1000000n : 0n)}%${formatMicroseconds(targetUs + 1000000n)}`;
-    const packets = await this.cutPackets(source, String(info.videoIndex), interval, signal);
+    const endTargetUs = originUs + endUs;
+    // 只在执行裁剪时读取起点和终点附近的包；用关键帧 DTS 定位，避免 B 帧导致退到前一个 GOP。
+    const packets = await this.cutPackets(source, String(info.videoIndex), `${nearWindow(targetUs)},${nearWindow(endTargetUs)}`, signal);
     const key = packets.find(p => p.flags?.includes('K') && Math.abs(Number(p.pts_time) * 1e6 - Number(targetUs)) <= 2);
     if (!key?.data_hash) throw new Error('未找到方案指定的关键帧，已停止导出，请重新分析素材');
-    let inputSeek: string[] = [], outputSeek: string[] = [], durationUs = endUs;
+    let inputSeek: string[] = [], outputSeek: string[] = [], durationUs = endUs, decodeUs: bigint | undefined;
     if (Number.isFinite(Number(key.dts_time))) {
-      const decodeUs = BigInt(Math.round(Number(key.dts_time) * 1e6));
+      decodeUs = BigInt(Math.round(Number(key.dts_time) * 1e6));
       if (decodeUs > originUs) inputSeek = ['-seek2any', '1', '-seek_timestamp', '1', '-ss', formatMicroseconds(decodeUs)];
       outputSeek = ['-ss', formatMicroseconds(decodeUs)];
       durationUs = endUs + originUs - decodeUs;
@@ -947,10 +949,30 @@ class PlanExecution {
       }
       inputSeek = ['-start_at_zero'];
     }
+    // 复制按解码顺序截断，会带出结束点之后、解码较早的画面，拼接后出现时间回退或闪现已删除内容。
+    // 只丢弃最后一个结束点前画面之后的尾包；排在它前面的越界画面可能被保留画面参考，不能删除。
+    // 输出端 -ss 配合 -copyts 时，滤镜看到的时间为原片时间减去关键帧 DTS；缺少 DTS 的顺序复制保持原行为。
+    let tail: { keep: CutPacket; trimArgs: string[] } | undefined;
+    const videoOutput = streams.findIndex(stream => stream.index === info.videoIndex);
+    if (decodeUs !== undefined && videoOutput >= 0) {
+      let last = -1;
+      packets.forEach((packet, index) => { const pts = packetMicroseconds(packet.pts_time); if (pts !== undefined && pts < endTargetUs) last = index; });
+      const cutoffUs = last >= 0 ? packetMicroseconds(packets[last + 1]?.dts_time) : undefined;
+      if (cutoffUs !== undefined && cutoffUs > decodeUs) {
+        tail = { keep: packets[last], trimArgs: [`-bsf:${videoOutput}`, `noise=drop='gte(dts*tb,${formatMicroseconds(cutoffUs - decodeUs - 1n)}5)'`] };
+      }
+    }
     const mp4 = ['.mp4', '.mov', '.m4v'].includes(path.extname(output).toLowerCase());
-    await this.runStep(progressKey, ['-n', '-copyts', ...inputSeek, '-i', source, ...outputSeek, '-t', formatMicroseconds(durationUs), '-c', 'copy', '-avoid_negative_ts', 'make_zero', ...(mp4 ? ['-movie_timescale', '720000'] : []), ...streams.flatMap(stream => ['-map', `0:${stream.index}`]), ...this.audioDispositions(streams), output], Number(durationUs) / 1000, signal);
-    const [first] = await this.cutPackets(output, 'V:0', '%+#1', signal);
+    await this.runStep(progressKey, ['-n', '-copyts', ...inputSeek, '-i', source, ...outputSeek, '-t', formatMicroseconds(durationUs), '-c', 'copy', ...(tail?.trimArgs ?? []), '-avoid_negative_ts', 'make_zero', ...(mp4 ? ['-movie_timescale', '720000'] : []), ...streams.flatMap(stream => ['-map', `0:${stream.index}`]), ...this.audioDispositions(streams), output], Number(durationUs) / 1000, signal);
+    const written = await this.cutPackets(output, 'V:0', tail ? `%+#1,${formatMicroseconds(durationUs > 1000000n ? durationUs - 1000000n : 0n)}%` : '%+#1', signal);
+    const first = written[0];
     if (!first?.flags?.includes('K') || first.data_hash !== key.data_hash) throw new Error('导出首帧与方案关键帧不符，已停止发布输出');
+    if (tail) {
+      // 复制不改变相对时间：成品最后一个包应正是结束点前最后解码的画面。
+      const last = written[written.length - 1], expected = packetMicroseconds(tail.keep.pts_time)! - packetMicroseconds(key.pts_time)!;
+      const actual = (packetMicroseconds(last?.pts_time) ?? -1n) - (packetMicroseconds(first.pts_time) ?? 0n);
+      if (last?.data_hash !== tail.keep.data_hash || actual - expected > 2n || expected - actual > 2n) throw new Error('导出分段末尾与方案结束点不符，已停止发布输出');
+    }
   }
   private async concat(files: string[], output: string, directory: string, signal?: AbortSignal, progressKey?: string) {
     const list = path.join(directory, 'concat.txt');
