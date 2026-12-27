@@ -21,6 +21,8 @@ type Encoder = 'cpu' | 'nvenc' | 'qsv';
 type CutPacket = { pts_time?: string; dts_time?: string; flags?: string; data_hash?: string };
 const packetMicroseconds = (value?: string) => value && Number.isFinite(Number(value)) ? BigInt(Math.round(Number(value) * 1e6)) : undefined;
 const nearWindow = (us: bigint) => `${formatMicroseconds(us > 1000000n ? us - 1000000n : 0n)}%${formatMicroseconds(us + 1000000n)}`;
+const isMp4Container = (file: string) => ['.mp4', '.mov', '.m4v'].includes(path.extname(file).toLowerCase());
+const mp4TimescaleArgs = (file: string) => isMp4Container(file) ? ['-movie_timescale', '720000'] : [];
 type InputProvider = KeyframeProber['input'];
 type PreparedSource = Readonly<{ identity: string; info: ProbedFile }>;
 type PlanExecutionData = Readonly<{
@@ -952,20 +954,53 @@ class PlanExecution {
     // 复制按解码顺序截断，会带出结束点之后、解码较早的画面，拼接后出现时间回退或闪现已删除内容。
     // 只丢弃最后一个结束点前画面之后的尾包；排在它前面的越界画面可能被保留画面参考，不能删除。
     // 输出端 -ss 配合 -copyts 时，滤镜看到的时间为原片时间减去关键帧 DTS；缺少 DTS 的顺序复制保持原行为。
-    let tail: { keep: CutPacket; trimArgs: string[] } | undefined;
+    let tail: { keep: CutPacket; verifyFromUs: bigint; trimArgs: string[] } | undefined;
     const videoOutput = streams.findIndex(stream => stream.index === info.videoIndex);
     if (decodeUs !== undefined && videoOutput >= 0) {
-      let last = -1;
-      packets.forEach((packet, index) => { const pts = packetMicroseconds(packet.pts_time); if (pts !== undefined && pts < endTargetUs) last = index; });
-      const cutoffUs = last >= 0 ? packetMicroseconds(packets[last + 1]?.dts_time) : undefined;
-      if (cutoffUs !== undefined && cutoffUs > decodeUs) {
-        tail = { keep: packets[last], trimArgs: [`-bsf:${videoOutput}`, `noise=drop='gte(dts*tb,${formatMicroseconds(cutoffUs - decodeUs - 1n)}5)'`] };
+      const findTailBoundary = (list: CutPacket[]) => {
+        let last = -1;
+        list.forEach((packet, index) => { const pts = packetMicroseconds(packet.pts_time); if (pts !== undefined && pts < endTargetUs) last = index; });
+        const keep = last >= 0 ? list[last] : undefined, next = last >= 0 ? list[last + 1] : undefined;
+        const keepDtsUs = keep ? packetMicroseconds(keep.dts_time) : undefined;
+        return {
+          keep, next,
+          keepPtsUs: keep ? packetMicroseconds(keep.pts_time) : undefined,
+          keepDtsUs,
+          hasValidKeep: Boolean(keep && keepDtsUs !== undefined && keepDtsUs >= decodeUs),
+          cutoffUs: next ? packetMicroseconds(next.dts_time) : undefined,
+        };
+      };
+      let found = findTailBoundary(packets);
+      const mediaEndUs = originUs + ceilMicroseconds(millisecondsTime(info.durationMs));
+      // 稀疏帧或长 B 帧跨度下，默认 ±1s 终点窗可能漏掉末包或首个越界包，仅此时按需扩窗重试，常规视频零额外开销。
+      const crossedWindowGap = found.keepPtsUs !== undefined && endTargetUs - found.keepPtsUs > 1000000n && endTargetUs - targetUs > 2000000n;
+      const missingBoundary = !found.hasValidKeep || crossedWindowGap || (!found.next && endTargetUs + 1000000n < mediaEndUs);
+      if (missingBoundary && (endTargetUs < mediaEndUs || Boolean(found.next))) {
+        const minFromUs = decodeUs > 0n ? decodeUs : 0n;
+        for (let radiusUs = 8000000n; ; radiusUs *= 4n) {
+          const fromUs = endTargetUs > radiusUs && endTargetUs - radiusUs > minFromUs ? endTargetUs - radiusUs : minFromUs;
+          const toUs = endTargetUs + radiusUs;
+          found = findTailBoundary(await this.cutPackets(source, String(info.videoIndex), `${formatMicroseconds(fromUs)}%${formatMicroseconds(toUs)}`, signal));
+          if (found.hasValidKeep && (found.next || toUs >= mediaEndUs)) break;
+          if (fromUs <= minFromUs && toUs >= mediaEndUs) break;
+        }
+      }
+      if (found.keep && found.cutoffUs !== undefined && found.cutoffUs > decodeUs) {
+        // 下刀点取“最后一个保留包 DTS”与“首个丢弃包 DTS”的中点；用差值减半避免负数 BigInt 向零截断越过 cutoffUs。
+        const boundaryUs = found.hasValidKeep && found.cutoffUs > found.keepDtsUs!
+          ? found.keepDtsUs! + (found.cutoffUs - found.keepDtsUs!) / 2n
+          : found.cutoffUs - 1n;
+        const keepRelDtsUs = found.keepDtsUs !== undefined && found.keepDtsUs > decodeUs ? found.keepDtsUs - decodeUs : 0n;
+        tail = {
+          keep: found.keep,
+          verifyFromUs: keepRelDtsUs > 1000000n ? keepRelDtsUs - 1000000n : 0n,
+          trimArgs: [`-bsf:${videoOutput}`, `noise=drop='gte(dts*tb,${formatMicroseconds(boundaryUs - decodeUs)}5)'`],
+        };
       }
     }
-    const mp4 = ['.mp4', '.mov', '.m4v'].includes(path.extname(output).toLowerCase());
-    await this.runStep(progressKey, ['-n', '-copyts', ...inputSeek, '-i', source, ...outputSeek, '-t', formatMicroseconds(durationUs), '-c', 'copy', ...(tail?.trimArgs ?? []), '-avoid_negative_ts', 'make_zero', ...(mp4 ? ['-movie_timescale', '720000'] : []), ...streams.flatMap(stream => ['-map', `0:${stream.index}`]), ...this.audioDispositions(streams), output], Number(durationUs) / 1000, signal);
+    await this.runStep(progressKey, ['-n', '-copyts', ...inputSeek, '-i', source, ...outputSeek, '-t', formatMicroseconds(durationUs), '-c', 'copy', ...(tail?.trimArgs ?? []), '-avoid_negative_ts', 'make_zero', ...mp4TimescaleArgs(output), ...streams.flatMap(stream => ['-map', `0:${stream.index}`]), ...this.audioDispositions(streams), output], Number(durationUs) / 1000, signal);
     // 给第二区间显式闭合绝对时间戳上界，规避 FFprobe 6.0 省略上界（`%+#1,start%`）偶发跳过第二区间的缺陷，也不受大 GOP 回退 seek 截断影响。
-    const written = await this.cutPackets(output, 'V:0', tail ? `%+#1,${formatMicroseconds(durationUs > 1000000n ? durationUs - 1000000n : 0n)}%${formatMicroseconds(durationUs + 60000000n)}` : '%+#1', signal);
+    const written = await this.cutPackets(output, 'V:0', tail ? `%+#1,${formatMicroseconds(tail.verifyFromUs)}%${formatMicroseconds(durationUs + 60000000n)}` : '%+#1', signal);
     const first = written[0];
     if (!first?.flags?.includes('K') || first.data_hash !== key.data_hash) throw new Error('导出首帧与方案关键帧不符，已停止发布输出');
     if (tail) {
@@ -983,7 +1018,7 @@ class PlanExecution {
     let durationMs = info.containerDurationMs;
     // 分段数可能很多，逐个读取元数据，避免进度统计同时启动大量 FFprobe。
     for (const file of files.slice(1)) durationMs += (await probeFile(file, this.ffprobePath, signal, 'output')).containerDurationMs;
-    await this.runStep(progressKey, ['-n', '-f', 'concat', '-safe', '0', '-i', list, '-map', '0', '-c', 'copy', ...this.audioDispositions(info.streams), output], durationMs, signal);
+    await this.runStep(progressKey, ['-n', '-f', 'concat', '-safe', '0', '-i', list, '-map', '0', '-c', 'copy', ...mp4TimescaleArgs(output), ...this.audioDispositions(info.streams), output], durationMs, signal);
   }
   private audioDispositions(streams: MediaStreamInfo[]) { return streams.filter(stream => stream.type === 'audio').flatMap((stream, index) => [`-disposition:a:${index}`, stream.default ? 'default' : '0']); }
   private async verify(file: string, expected: MediaStreamInfo[], signal?: AbortSignal, precise = false) {
@@ -1147,7 +1182,7 @@ class PlanExecution {
           }));
         }
         // 完成拼接后才统一移动展示起点；修改中间片会使跨段解码时间重叠。
-        if (!needCompress && ['.mp4', '.mov', '.m4v'].includes(path.extname(output).toLowerCase())) {
+        if (!needCompress && isMp4Container(output)) {
           const packet = JSON.parse(await runMediaTool(this.ffprobePath, ['-v', 'error', '-select_streams', 'V:0', '-read_intervals', '%+#1', '-show_packets', '-show_entries', 'packet=pts_time', '-of', 'json', output], { signal, timeoutMs: 30000 })).packets?.[0];
           if (!Number.isFinite(Number(packet?.pts_time))) throw new Error('无法校准导出展示起点');
           const file = await fs.promises.open(output, 'r+');
