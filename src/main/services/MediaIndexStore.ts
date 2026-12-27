@@ -13,6 +13,7 @@ export class MediaIndexStore {
   private failures = new Map<string, { identity?: string; message: string }>();
   private rechecks = new Map<string, Promise<void>>();
   private writes = new Map<string, Promise<MediaIndexRecord>>();
+  private activeReads = new Map<string, Set<Promise<unknown>>>();
   readonly ready: Promise<void>;
   private diagnostics: string[] = [];
   get issues() { return [...this.diagnostics, ...Array.from(this.failures.values(), failure => failure.message)]; }
@@ -98,26 +99,39 @@ export class MediaIndexStore {
     return this.lookup(identity);
   }
   async read<T>(record: MediaIndexRecord, validate?: (value: T) => boolean): Promise<T> {
-    try {
-      const value = JSON.parse(await fs.promises.readFile(path.join(this.directory, record.id, 'data.json'), 'utf8')) as T;
-      if (validate && !validate(value)) throw new Error('索引数据结构或源绑定无效');
-      return value;
-    }
-    catch (error) {
-      const message = `索引 ${record.id} 数据无法读取，文件已保留，不自动重新扫描：${String(error)}`;
-      if (this.entries.get(record.identity) === record) this.entries.delete(record.identity);
-      this.failures.set(record.id, { identity: record.identity, message });
-      this.onIssuesChanged?.();
-      throw new Error(message);
+    while (this.writes.has(record.identity)) await this.writes.get(record.identity)!.catch(() => {});
+    const pending = (async () => {
+      try {
+        const value = JSON.parse(await fs.promises.readFile(path.join(this.directory, record.id, 'data.json'), 'utf8')) as T;
+        if (validate && !validate(value)) throw new Error('索引数据结构或源绑定无效');
+        return value;
+      }
+      catch (error) {
+        const message = `索引 ${record.id} 数据无法读取，文件已保留，不自动重新扫描：${String(error)}`;
+        if (this.entries.get(record.identity) === record) this.entries.delete(record.identity);
+        this.failures.set(record.id, { identity: record.identity, message });
+        this.onIssuesChanged?.();
+        throw new Error(message);
+      }
+    })();
+    const readers = this.activeReads.get(record.identity) ?? new Set<Promise<unknown>>();
+    this.activeReads.set(record.identity, readers);
+    readers.add(pending);
+    try { return await pending; }
+    finally {
+      readers.delete(pending);
+      if (!readers.size) this.activeReads.delete(record.identity);
     }
   }
-  async publish(file: string, identity: string, kind: MediaIndexRecord['kind'], info: ProbedFile, data: unknown): Promise<MediaIndexRecord> {
+  async publish(file: string, identity: string, kind: MediaIndexRecord['kind'], info: ProbedFile, data: unknown, replace?: MediaIndexRecord): Promise<MediaIndexRecord> {
     await this.ready;
     if (await fileIdentityAsync(file) !== identity) throw new Error('原片变化，索引不能发布');
-    const hit = this.requireKnown(this.lookup(identity)); if (hit) return hit;
+    const hit = this.requireKnown(this.lookup(identity));
+    if (hit && hit !== replace) return hit;
+    if (replace && (replace.identity !== identity || hit !== replace)) throw new Error('待升级的索引记录已变化，未覆盖原索引');
     const pending = this.writes.get(identity); if (pending) return pending;
     const task = (async () => {
-      const record: MediaIndexRecord = { version: 1, id: randomUUID(), identity, source: path.resolve(file), kind, info, usable: !(data as { discontinuity?: string }).discontinuity };
+      const record: MediaIndexRecord = { version: 1, id: replace ? replace.id : randomUUID(), identity, source: path.resolve(file), kind, info, usable: !(data as { discontinuity?: string }).discontinuity };
       const dataDirectory = await fs.promises.realpath(path.dirname(this.directory));
       const { dev, ino } = await fs.promises.stat(dataDirectory, { bigint: true });
       const indexVolume = (await fs.promises.stat(this.directory, { bigint: true })).dev;
@@ -139,9 +153,18 @@ export class MediaIndexStore {
         await write('data.json', data);
         if (await fileIdentityAsync(file) !== identity) throw new Error('原片变化，索引未发布');
         await write('record.json', record);
-        // 同盘目录重命名同时发布数据与完成记录；发布前的半成品留在登记任务目录。
-        await fs.promises.rename(taskDirectory, path.join(this.directory, record.id));
-        published = true;
+        const target = path.join(this.directory, record.id);
+        if (replace) {
+          // 等待在途读取结束后再原地替换；先更新 record.json 再更新 data.json，中断时旧版 data.json 仍可幂等重试。
+          const readers = this.activeReads.get(identity);
+          if (readers?.size) await Promise.allSettled([...readers]);
+          await fs.promises.rename(path.join(taskDirectory, 'record.json'), path.join(target, 'record.json'));
+          await fs.promises.rename(path.join(taskDirectory, 'data.json'), path.join(target, 'data.json'));
+        } else {
+          // 同盘目录重命名同时发布数据与完成记录；发布前的半成品留在登记任务目录。
+          await fs.promises.rename(taskDirectory, target);
+          published = true;
+        }
         this.entries.set(identity, record);
         return record;
       } finally {

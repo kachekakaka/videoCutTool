@@ -12,7 +12,8 @@ import { frameEpsilon, type FrameBounds } from '../../shared/frameConfirmation';
 
 interface FrameWindow { points: number[]; center: number; videoStart: number; reachesEnd: boolean }
 
-interface FrameIndex { version: 5; identity: string; points: KeyframePoint[] }
+export const FRAME_INDEX_VERSION = 6;
+interface FrameIndex { version: typeof FRAME_INDEX_VERSION; identity: string; points: KeyframePoint[] }
 export class KeyframeProber {
   private ffprobePath: string;
   private pending = new Map<string, SharedJob<FrameIndex>>();
@@ -24,13 +25,15 @@ export class KeyframeProber {
   }
   updateTool(preferredPath?: string) { this.ffprobePath = resolveTool('ffprobe', preferredPath); this.frameWindows.clear(); }
   async shutdown() { this.closing = true; await Promise.all([...this.pending.values()].map(job => { job.controller.abort(); return job.promise.catch(() => {}); })); }
-  private async savedIndex(saved?: MediaIndexRecord): Promise<FrameIndex | null> {
-    if (saved?.kind !== 'frames') return null;
-    return this.store!.read<FrameIndex>(saved, index => {
-      if (!saved.usable || index.version !== 5 || typeof index.identity !== 'string' || !index.identity.endsWith(`:${saved.identity}`) || !Array.isArray(index.points) || !index.points.length) throw new Error('关键帧索引记录无效');
+  private async readSavedIndex(saved?: MediaIndexRecord): Promise<{ index: FrameIndex | null; stale?: MediaIndexRecord }> {
+    if (saved?.kind !== 'frames') return { index: null };
+    const loaded = await this.store!.read<{ version: number; identity: string; points: KeyframePoint[] }>(saved, index => {
+      if (!saved.usable || (index.version !== 5 && index.version !== FRAME_INDEX_VERSION) || typeof index.identity !== 'string' || !index.identity.endsWith(`:${saved.identity}`) || !Array.isArray(index.points) || !index.points.length) throw new Error('关键帧索引记录无效');
       if (index.points.some((point, i) => !Number.isFinite(point.timeMs) || !Number.isFinite(timeMs(point.time)) || BigInt(point.time.denominator) <= 0n || Math.abs(timeMs(point.time) - point.timeMs) > .000001 || point.timeMs > saved.info.durationMs + 1000 || (i > 0 && compareTime(index.points[i - 1].time, point.time) >= 0))) throw new Error('关键帧索引时间无效');
       return true;
     });
+    // version 5 为 MP4 elst 轨道刻度量化修复前的合法旧版索引，触发安全重建而非按文件损坏阻塞。
+    return loaded.version === FRAME_INDEX_VERSION ? { index: loaded as FrameIndex } : { index: null, stale: saved };
   }
   private async scan(file: string, info: ProbedFile, tool: string, signal: AbortSignal): Promise<{ points: KeyframePoint[]; missing: boolean }> {
     let tail = '', missing = false;
@@ -55,9 +58,9 @@ export class KeyframeProber {
   private async getIndex(file: string, info: ProbedFile, tool: string, signal?: AbortSignal): Promise<FrameIndex> {
     if (this.closing || signal?.aborted) throw abortError();
     const sourceIdentity = await fileIdentityAsync(file), identity = `${tool}:${sourceIdentity}`;
-    const cached = await this.savedIndex((await this.store.resolve(file)).record);
+    const cached = await this.readSavedIndex((await this.store.resolve(file)).record);
     if (this.closing || signal?.aborted) throw abortError();
-    if (cached) return cached;
+    if (cached.index) return cached.index;
     let job = this.pending.get(identity);
     if (!job || job.controller.signal.aborted) {
       const controller = new AbortController();
@@ -65,16 +68,17 @@ export class KeyframeProber {
       created.promise = this.limiter.run(async () => {
         if (this.closing) throw abortError();
         const { record, uncertain } = await this.store.resolve(file);
-        const published = await this.savedIndex(record); if (published) return published;
-        const table = await readMp4Keyframes(file, info, controller.signal);
+        const published = await this.readSavedIndex(record); if (published.index) return published.index;
+        const effectiveInfo = published.stale && info.videoStartPts === undefined ? await probeFile(file, tool, controller.signal, 'refresh') : info;
+        const table = await readMp4Keyframes(file, effectiveInfo, controller.signal);
         if (!table && uncertain) throw new Error('索引归属尚未确认，采样表不足以确定关键帧，未重新扫描原片。请检查索引后重试');
-        const result = table ? { points: table, missing: false } : await this.scan(file, info, tool, controller.signal);
+        const result = table ? { points: table, missing: false } : await this.scan(file, effectiveInfo, tool, controller.signal);
         if (result.missing) throw new Error('关键帧时间戳不完整，不能可靠建立索引；未再次扫描原片');
         if (!result.points.length) throw new Error('没有取得有效关键帧时间戳，请检查素材或媒体工具后重试');
         if (await fileIdentityAsync(file) !== sourceIdentity) throw new Error('扫描期间源视频发生变化，请重新载入');
-        const index: FrameIndex = { version: 5, identity, points: result.points };
+        const index: FrameIndex = { version: FRAME_INDEX_VERSION, identity, points: result.points };
         if (controller.signal.aborted || this.closing) throw abortError();
-        if (!uncertain) await this.store.publish(file, sourceIdentity, 'frames', info, index);
+        if (!uncertain) await this.store.publish(file, sourceIdentity, 'frames', effectiveInfo, index, published.stale);
         return index;
       }, controller.signal).finally(() => { if (this.pending.get(identity) === created) this.pending.delete(identity); });
       job = created; this.pending.set(identity, job);
@@ -97,7 +101,7 @@ export class KeyframeProber {
     this.maintenance.protect(file);
     if (this.closing) throw abortError();
     const identity = await fileIdentityAsync(file), tool = this.ffprobePath, info = await probeFile(file, tool, signal, 'open');
-    const index = await this.savedIndex((await this.store.resolve(file)).record);
+    const { index } = await this.readSavedIndex((await this.store.resolve(file)).record);
     if (this.closing || signal?.aborted) throw abortError();
     if (await fileIdentityAsync(file) !== identity) throw new Error('读取期间素材已变化，请重新打开');
     return this.toMetadata(file, info, index?.points);

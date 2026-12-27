@@ -964,7 +964,8 @@ class PlanExecution {
     }
     const mp4 = ['.mp4', '.mov', '.m4v'].includes(path.extname(output).toLowerCase());
     await this.runStep(progressKey, ['-n', '-copyts', ...inputSeek, '-i', source, ...outputSeek, '-t', formatMicroseconds(durationUs), '-c', 'copy', ...(tail?.trimArgs ?? []), '-avoid_negative_ts', 'make_zero', ...(mp4 ? ['-movie_timescale', '720000'] : []), ...streams.flatMap(stream => ['-map', `0:${stream.index}`]), ...this.audioDispositions(streams), output], Number(durationUs) / 1000, signal);
-    const written = await this.cutPackets(output, 'V:0', tail ? `%+#1,${formatMicroseconds(durationUs > 1000000n ? durationUs - 1000000n : 0n)}%` : '%+#1', signal);
+    // 给第二区间显式闭合绝对时间戳上界，规避 FFprobe 6.0 省略上界（`%+#1,start%`）偶发跳过第二区间的缺陷，也不受大 GOP 回退 seek 截断影响。
+    const written = await this.cutPackets(output, 'V:0', tail ? `%+#1,${formatMicroseconds(durationUs > 1000000n ? durationUs - 1000000n : 0n)}%${formatMicroseconds(durationUs + 60000000n)}` : '%+#1', signal);
     const first = written[0];
     if (!first?.flags?.includes('K') || first.data_hash !== key.data_hash) throw new Error('导出首帧与方案关键帧不符，已停止发布输出');
     if (tail) {

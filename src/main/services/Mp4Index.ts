@@ -2,7 +2,7 @@ import fs from 'fs';
 import type { FileHandle } from 'fs/promises';
 import { isMainThread } from 'node:worker_threads';
 import { KeyframePoint } from '../../shared/types';
-import { addTime, rational, subtractTime, timeMs } from '../../shared/mediaTime';
+import { rational, subtractTime, timeMs } from '../../shared/mediaTime';
 import { abortError, ProbedFile } from './MediaTools';
 import { recoveryNal } from './H264RecoveryPoint';
 import { precedingOffsets, type BytesPatch, type Mp4SeekOverlay } from './Mp4SeekRange';
@@ -36,7 +36,7 @@ export async function readMp4Keyframes(file: string, info: ProbedFile, signal?: 
   try {
     const movie = await readMovie(f, signal);
     if (signal?.aborted) throw abortError();
-    return movie && movieKeyframes(movie.data, info);
+    return movie && movieKeyframes(movie.data, info, undefined, { timeBase: info.timeBase, startPts: info.videoStartPts });
   } finally { await f.close(); }
 }
 
@@ -71,13 +71,14 @@ async function readMovie(f: FileHandle, signal?: AbortSignal) {
 }
 
 export type SeekMediaInfo = Pick<ProbedFile, 'streams' | 'durationMs' | 'origin'>;
-function movieKeyframes(movie: Buffer, info: SeekMediaInfo, retained?: Set<number>) {
+function movieKeyframes(movie: Buffer, info: SeekMediaInfo, retained?: Set<number>, verify?: { timeBase: string; startPts?: number }) {
     const top = boxes(movie), mvhd = get(top, 'mvhd'); if (!mvhd || get(top, 'mvex')) return;
     const movieScale = timeScale(mvhd, '影片时间头 (mvhd)');
     const tracks = top.filter(b => b.type === 'trak').map(b => boxes(b.data)).filter(t => { const media = get(t, 'mdia'); return media && get(boxes(media), 'hdlr')?.toString('ascii', 8, 12) === 'vide'; });
     if (tracks.length !== 1 || info.streams.filter(s => s.type === 'video').length !== 1) return;
     const track = tracks[0], media = boxes(get(track, 'mdia')!);
     const scale = timeScale(get(media, 'mdhd'), '轨道时间头 (mdhd)');
+    if (verify && verify.timeBase !== `1/${scale}`) return;
     const minf = get(media, 'minf'); if (!minf) return;
     const table = get(boxes(minf), 'stbl'); if (!table) return;
     const samples = boxes(table), stts = get(samples, 'stts'), stsz = get(samples, 'stsz'), ctts = get(samples, 'ctts'), stss = get(samples, 'stss');
@@ -85,7 +86,7 @@ function movieKeyframes(movie: Buffer, info: SeekMediaInfo, retained?: Set<numbe
     if (stsz.length < 12) throw new Error('MP4 样本大小表不完整');
     const count = stsz.readUInt32BE(8);
     if (!count) throw new Error('MP4 视频样本表没有样本');
-    let offset = rational(0n, 1n);
+    let offsetTicks = 0n;
     const edts = get(track, 'edts');
     if (edts) {
       const elst = get(boxes(edts), 'elst'); if (!elst || ![0, 1].includes(elst[0])) return;
@@ -98,8 +99,15 @@ function movieKeyframes(movie: Buffer, info: SeekMediaInfo, retained?: Set<numbe
         const start = wide ? elst.readBigInt64BE(p + 8) : BigInt(elst.readInt32BE(p + 4));
         const rateAt = p + (wide ? 16 : 8); if (elst.readInt16BE(rateAt) !== 1 || elst.readInt16BE(rateAt + 2) !== 0) return;
         if (start === -1n && !mediaEdits) empty += duration;
-        else { if (++mediaEdits !== 1 || i !== count - 1) return; offset = subtractTime(rational(empty, BigInt(movieScale)), rational(start, BigInt(scale))); }
+        else {
+          if (start < 0n || ++mediaEdits !== 1 || i !== count - 1) return;
+          // 与 FFmpeg mov 解封装的 av_rescale 一致：将电影刻度下的空编辑段四舍五入量化为轨道整数刻度。
+          const movieDen = BigInt(movieScale);
+          const emptyTicks = (empty * BigInt(scale) + movieDen / 2n) / movieDen;
+          offsetTicks = emptyTicks - start;
+        }
       }
+      if (count > 0 && !mediaEdits) return;
     }
     if (stss && (stss.length < 8 || stss.length !== 8 + stss.readUInt32BE(4) * 4)) throw new Error('MP4 关键帧样本表不完整');
     const keys = stss ? Array.from({ length: stss.readUInt32BE(4) }, (_, i) => stss.readUInt32BE(8 + i * 4)) : undefined;
@@ -113,16 +121,22 @@ function movieKeyframes(movie: Buffer, info: SeekMediaInfo, retained?: Set<numbe
       if (r.some(x => !x.count) || r.reduce((sum, x) => sum + x.count, 0) !== count) throw new Error('MP4 样本与时间表数量不符'); return r;
     };
     const decode = runs(stts), composition = ctts ? runs(ctts, ctts[0] === 1) : [{ count, value: 0 }];
-    let d = 0, c = 0, dl = decode[0].count, cl = composition[0].count, ticks = 0n, key = 0; const points: KeyframePoint[] = [];
+    let d = 0, c = 0, dl = decode[0].count, cl = composition[0].count, ticks = 0n, key = 0;
+    let minPts: bigint | undefined;
+    const points: KeyframePoint[] = [];
     for (let i = 1; i <= count; i++) {
+      const pts = ticks + BigInt(composition[c].value) + offsetTicks;
+      if (minPts === undefined || pts < minPts) minPts = pts;
       if (!keys || keys[key] === i) {
-        const time = subtractTime(addTime(rational(ticks + BigInt(composition[c].value), BigInt(scale)), offset), info.origin);
+        const time = subtractTime(rational(pts, BigInt(scale)), info.origin);
         const ms = timeMs(time); if (ms <= info.durationMs + 1000 && (!retained || retained.has(i))) points.push({ time, timeMs: ms }); key++;
       }
       ticks += BigInt(decode[d].value);
       if (--dl === 0 && d + 1 < decode.length) dl = decode[++d].count;
       if (--cl === 0 && c + 1 < composition.length) cl = composition[++c].count;
     }
+    // 核对采样表推算的首帧刻度与 FFprobe 实际首帧刻度；若不一致（如复杂编辑表裁剪片头），回退扫描以避免写入错误索引。
+    if (verify?.startPts !== undefined && minPts !== BigInt(verify.startPts)) return;
     points.sort((a, b) => a.timeMs - b.timeMs);
     if (!points.length || points.some((p, i) => !Number.isFinite(p.timeMs) || (i > 0 && p.timeMs <= points[i - 1].timeMs))) throw new Error('MP4 关键帧时间表无效');
     return points;

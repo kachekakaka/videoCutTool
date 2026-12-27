@@ -101,14 +101,15 @@ export interface ProbedFile {
   containerDurationMs: number;
   displayAspectRatio: number;
   videoIndex: number; timeBase: string; streams: MediaStreamInfo[]; videoStartMs: number;
+  videoStartPts?: number;
 }
 const basicJobs = new Map<string, SharedJob<ProbedFile>>();
 const basicCache = new Map<string, { time: number; value: ProbedFile }>();
 let indexLookup: ((file: string, recheck: boolean) => Promise<ProbedFile | 'unknown' | undefined>) | undefined;
 export function setMediaIndexLookup(lookup: typeof indexLookup) { indexLookup = lookup; }
-export async function probeFile(file: string, ffprobe: string, signal?: AbortSignal, mode: 'open' | 'reuse' | 'output' = 'reuse'): Promise<ProbedFile> {
+export async function probeFile(file: string, ffprobe: string, signal?: AbortSignal, mode: 'open' | 'reuse' | 'refresh' | 'output' = 'reuse'): Promise<ProbedFile> {
   if (closing || signal?.aborted) throw abortError();
-  const indexed = mode === 'output' ? undefined : await indexLookup?.(file, mode === 'open');
+  const indexed = mode === 'output' || mode === 'refresh' ? undefined : await indexLookup?.(file, mode === 'open');
   if (closing || signal?.aborted) throw abortError();
   if (indexed && indexed !== 'unknown') return structuredClone(indexed);
   const limited = indexed === 'unknown';
@@ -177,6 +178,7 @@ async function probeUncached(file: string, ffprobe: string, signal: AbortSignal,
   return {
     durationMs: Math.round(duration * 1000), containerDurationMs: duration * 1000, width: rotated ? video.height : video.width, height: rotated ? video.width : video.height,
     fps, videoIndex: video.index, timeBase: video.time_base, videoStartMs: (Number(video.start_time || 0) - Number(data.format?.start_time || 0)) * 1000,
+    videoStartPts: Number.isSafeInteger(video.start_pts) ? video.start_pts : undefined,
     displayAspectRatio: rotated ? 1 / displayRatio : displayRatio,
     origin: secondsTime(String(data.format?.start_time ?? '0')),
     streams: rawStreams.map((stream: any) => ({ index: stream.index, type: stream.codec_type, codec: stream.codec_name, bitRate: Number(stream.bit_rate) || Number(stream.tags?.BPS) || undefined, language: stream.tags?.language, attachedPicture: Boolean(stream.disposition?.attached_pic), default: Boolean(stream.disposition?.default) })),
