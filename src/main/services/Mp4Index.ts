@@ -3,6 +3,7 @@ import type { FileHandle } from 'fs/promises';
 import { isMainThread } from 'node:worker_threads';
 import { KeyframePoint } from '../../shared/types';
 import { rational, subtractTime, timeMs } from '../../shared/mediaTime';
+import { frameEpsilon } from '../../shared/frameConfirmation';
 import { abortError, ProbedFile } from './MediaTools';
 import { recoveryNal } from './H264RecoveryPoint';
 import { precedingOffsets, type BytesPatch, type Mp4SeekOverlay } from './Mp4SeekRange';
@@ -71,14 +72,14 @@ async function readMovie(f: FileHandle, signal?: AbortSignal) {
 }
 
 export type SeekMediaInfo = Pick<ProbedFile, 'streams' | 'durationMs' | 'origin'>;
-function movieKeyframes(movie: Buffer, info: SeekMediaInfo, retained?: Set<number>, verify?: { timeBase: string; startPts?: number }) {
+function movieTiming(movie: Buffer, info: SeekMediaInfo, timeBase?: string, maxSamples = Infinity) {
     const top = boxes(movie), mvhd = get(top, 'mvhd'); if (!mvhd || get(top, 'mvex')) return;
     const movieScale = timeScale(mvhd, '影片时间头 (mvhd)');
     const tracks = top.filter(b => b.type === 'trak').map(b => boxes(b.data)).filter(t => { const media = get(t, 'mdia'); return media && get(boxes(media), 'hdlr')?.toString('ascii', 8, 12) === 'vide'; });
     if (tracks.length !== 1 || info.streams.filter(s => s.type === 'video').length !== 1) return;
     const track = tracks[0], media = boxes(get(track, 'mdia')!);
     const scale = timeScale(get(media, 'mdhd'), '轨道时间头 (mdhd)');
-    if (verify && verify.timeBase !== `1/${scale}`) return;
+    if (timeBase !== undefined && timeBase !== `1/${scale}`) return;
     const minf = get(media, 'minf'); if (!minf) return;
     const table = get(boxes(minf), 'stbl'); if (!table) return;
     const samples = boxes(table), stts = get(samples, 'stts'), stsz = get(samples, 'stsz'), ctts = get(samples, 'ctts'), stss = get(samples, 'stss');
@@ -86,6 +87,7 @@ function movieKeyframes(movie: Buffer, info: SeekMediaInfo, retained?: Set<numbe
     if (stsz.length < 12) throw new Error('MP4 样本大小表不完整');
     const count = stsz.readUInt32BE(8);
     if (!count) throw new Error('MP4 视频样本表没有样本');
+    if (count > maxSamples) return;
     let offsetTicks = 0n;
     const edts = get(track, 'edts');
     if (edts) {
@@ -121,25 +123,70 @@ function movieKeyframes(movie: Buffer, info: SeekMediaInfo, retained?: Set<numbe
       if (r.some(x => !x.count) || r.reduce((sum, x) => sum + x.count, 0) !== count) throw new Error('MP4 样本与时间表数量不符'); return r;
     };
     const decode = runs(stts), composition = ctts ? runs(ctts, ctts[0] === 1) : [{ count, value: 0 }];
-    let d = 0, c = 0, dl = decode[0].count, cl = composition[0].count, ticks = 0n, key = 0;
+    return { count, scale, offsetTicks, keys, decode, composition };
+}
+
+type MovieTiming = NonNullable<ReturnType<typeof movieTiming>>;
+function visitSamples({ count, offsetTicks, decode, composition }: MovieTiming, visit: (sample: number, pts: bigint) => void) {
+    let d = 0, c = 0, dl = decode[0].count, cl = composition[0].count, ticks = 0n;
     let minPts: bigint | undefined;
-    const points: KeyframePoint[] = [];
     for (let i = 1; i <= count; i++) {
       const pts = ticks + BigInt(composition[c].value) + offsetTicks;
       if (minPts === undefined || pts < minPts) minPts = pts;
-      if (!keys || keys[key] === i) {
-        const time = subtractTime(rational(pts, BigInt(scale)), info.origin);
-        const ms = timeMs(time); if (ms <= info.durationMs + 1000 && (!retained || retained.has(i))) points.push({ time, timeMs: ms }); key++;
-      }
+      visit(i, pts);
       ticks += BigInt(decode[d].value);
       if (--dl === 0 && d + 1 < decode.length) dl = decode[++d].count;
       if (--cl === 0 && c + 1 < composition.length) cl = composition[++c].count;
     }
+    return minPts;
+}
+
+function movieKeyframes(movie: Buffer, info: SeekMediaInfo, retained?: Set<number>, verify?: { timeBase: string; startPts?: number }) {
+    const timing = movieTiming(movie, info, verify?.timeBase);
+    if (!timing) return;
+    const { keys, scale } = timing;
+    const points: KeyframePoint[] = [];
+    let key = 0;
+    const minPts = visitSamples(timing, (i, pts) => {
+      if (keys && keys[key] !== i) return;
+      key++;
+      if (retained && !retained.has(i)) return;
+      const time = subtractTime(rational(pts, BigInt(scale)), info.origin);
+      const ms = timeMs(time);
+      if (ms <= info.durationMs + 1000) points.push({ time, timeMs: ms });
+    });
     // 核对采样表推算的首帧刻度与 FFprobe 实际首帧刻度；若不一致（如复杂编辑表裁剪片头），回退扫描以避免写入错误索引。
     if (verify?.startPts !== undefined && minPts !== BigInt(verify.startPts)) return;
     points.sort((a, b) => a.timeMs - b.timeMs);
     if (!points.length || points.some((p, i) => !Number.isFinite(p.timeMs) || (i > 0 && p.timeMs <= points[i - 1].timeMs))) throw new Error('MP4 关键帧时间表无效');
     return points;
+}
+
+// 三份预览时间数组合计至多 12 MiB，超出单份预算的素材沿用局部探测。
+const maxPreviewSamples = 4 * 1024 * 1024 / Float64Array.BYTES_PER_ELEMENT;
+/** 仅在预览需要核对帧时读取 moov，跳过视频内容。 */
+export async function readMp4FrameTimes(file: string, info: ProbedFile, signal?: AbortSignal): Promise<Float64Array | undefined> {
+  if (info.videoStartPts === undefined) return;
+  const f = await fs.promises.open(file, 'r');
+  try {
+    const movie = await readMovie(f, signal);
+    if (signal?.aborted) throw abortError();
+    const timing = movie && movieTiming(movie.data, info, info.timeBase, maxPreviewSamples);
+    if (!timing) return;
+    const times = new Float64Array(timing.count), originMs = timeMs(info.origin);
+    const first = visitSamples(timing, (i, pts) => { times[i - 1] = Number(pts) / timing.scale * 1000 - originMs; });
+    // 编辑列表裁掉片头或样本时间不可信时，不能直接用表中时间确认切点。
+    if (first !== BigInt(info.videoStartPts)) return;
+    times.sort();
+    if (times[0] < -frameEpsilon || times[times.length - 1] > info.durationMs + 1) return;
+    for (let i = 1; i < times.length; i++) if (times[i] <= times[i - 1]) return;
+    times[0] = Math.max(0, times[0]);
+    return times;
+  } catch (error) {
+    // 采样表结构异常时仍可局部解码核对。取消和真实文件读取错误交还调用方。
+    if (signal?.aborted || (error as NodeJS.ErrnoException).code) throw error;
+    return undefined;
+  } finally { await f.close(); }
 }
 
 type Movie = NonNullable<Awaited<ReturnType<typeof readMovie>>>;

@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { ConfigService } from '../src/main/services/ConfigService';
 import { FRAME_INDEX_VERSION } from '../src/main/services/KeyframeProber';
 import { clearProbeCache, fileIdentityAsync, probeFile, resolveTool } from '../src/main/services/MediaTools';
+import { readMp4FrameTimes } from '../src/main/services/Mp4Index';
 import { ProcessingRuntime } from '../src/main/services/ProcessingRuntime';
 import { ProcessingTaskService } from '../src/main/services/ProcessingTaskService';
 import { caseDirectory } from './caseDirectory';
@@ -107,6 +108,8 @@ describe.skipIf(!available)('MP4 编辑列表非整除偏移的无损裁剪', ()
     const video = meta.streams.find((stream: { codec_type: string }) => stream.codec_type === 'video');
     // 确认测试样本真实复现 33ms 延迟在 1/15360 轨道刻度下的非整除舍入（33*15360/1000 = 506.88 -> 507）。
     expect(video).toMatchObject({ time_base: '1/15360', start_pts: 507 });
+    const times = await readMp4FrameTimes(h.source, await probeFile(h.source, ffprobe));
+    expect(times?.[0]).toBeCloseTo(507 / 15360 * 1000, 6);
 
     const originalCrcs = frameCrcs(h.source);
     const first = await h.cut('cut_1.mp4', [{ startMs: 2500, endMs: 4500 }]);
@@ -138,6 +141,9 @@ describe.skipIf(!available)('MP4 编辑列表非整除偏移的无损裁剪', ()
       // 索引中不应保留采样表误算出的负时间关键帧（-1s）。
       const meta = await runtime.indexes.prober.probe(h.source);
       expect(meta.keyframePoints?.every(point => point.timeMs >= -1)).toBe(true);
+      // 预览也必须放弃被裁掉的片头，改用局部解码确认目标帧。
+      expect(await readMp4FrameTimes(h.source, await probeFile(h.source, ffprobe))).toBeUndefined();
+      expect(await runtime.indexes.prober.frameBounds(h.source, 1501)).toMatchObject({ start: 1480, next: 1520 });
     });
     expect(result.ok, result.error?.message).toBe(true);
   }, 60000);

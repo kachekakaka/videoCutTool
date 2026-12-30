@@ -1,7 +1,7 @@
 import { useRef, useEffect, useLayoutEffect, useState, forwardRef, useImperativeHandle } from 'react';
 import { useStreamPlayback } from '../media/useStreamPlayback';
 import { DEFAULT_APP_CONFIG, type MediaMetadata } from '../../shared/types';
-import { frameEpsilon, frameMatches } from '../../shared/frameConfirmation';
+import { frameEpsilon, frameMatches, seekInsideFrame, type FrameBounds } from '../../shared/frameConfirmation';
 
 export interface VideoPlayerRef {
   scrubTo: (timeMs: number) => void;
@@ -136,6 +136,8 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
     const valid = () => epoch === navigationEpoch.current && video === videoRef.current && job === pendingSeek.current;
     const api = window.electronAPI;
     let candidate: SeekIndex | null = null;
+    let bounds: FrameBounds | undefined;
+    let retryMs: number | undefined;
     try {
       while (valid()) {
         const start = performance.now();
@@ -147,17 +149,19 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
           if (!valid()) return false;
         }
         const previous = presented.current;
-        const sameFrame = !candidate && previous && !video.seeking && (Math.abs(previous.ms - offset - (expected ?? target)) < frameEpsilon ||
-          Math.abs(video.currentTime * 1000 - offset - target) < frameEpsilon);
-        if (!sameFrame) video.currentTime = Math.max(0, (target + offset + 0.001) / 1000);
+        const sameFrame = !candidate && retryMs === undefined && previous && !video.seeking &&
+          Math.abs(previous.ms - offset - (expected ?? target)) < frameEpsilon;
+        if (!sameFrame) video.currentTime = Math.max(0, ((retryMs ?? target) + offset + 0.001) / 1000);
         while (valid()) {
           const shown = presented.current;
-          if (!video.seeking && shown && (sameFrame || shown !== previous)) {
+          // 同一张画面覆盖多个目标时刻时，浏览器可能只发 seeked，不再发帧回调。
+          // 等待迟到的新画面后仍需核对旧帧的展示区间，不能只看 currentTime。
+          if (!video.seeking && shown && (sameFrame || shown !== previous || performance.now() - start >= 100)) {
             const time = Math.max(0, shown.ms - offset);
-            let matches = frameMatches(target, time, expected);
-            if (matches === undefined && api) {
+            let matches = frameMatches(target, time, expected, bounds);
+            if (!matches && expected === undefined && !bounds && api) {
               job.used = true;
-              const bounds = await api.frameBounds(videoPath, time, job.id);
+              bounds = await api.frameBounds(videoPath, target, job.id);
               if (!valid()) return false;
               if (presented.current !== shown) continue;
               matches = frameMatches(target, time, expected, bounds);
@@ -175,6 +179,12 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
             }
             // seeked 可能先于新画面抵达。给对应的画面回调一个机会，避免把前一次点击的画面报错。
             if (performance.now() - start < 100) { await new Promise(resolve => setTimeout(resolve, 10)); continue; }
+            // 长展示帧、片尾和帧边界可能落到相邻画面。只向已查实的帧内重定位一次，
+            // 仍按原请求确认，连续快进也继续从原请求累加。
+            if (bounds && retryMs === undefined) {
+              retryMs = seekInsideFrame(bounds.start, bounds.next ?? durationMs);
+              break;
+            }
             if (activeIndex.current || candidate || !api || !sourceIdentity || currentPreview || !/\.mp4$/i.test(playbackPath)) throw new Error('显示画面与定位不符，请重新定位');
             job.used = true;
             candidate = await api.prepareSeekIndex(playbackPath, sourceIdentity, job.id);
@@ -207,7 +217,11 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
     const epoch = ++navigationEpoch.current;
     return seekConfirmed(target, epoch).then(ok => {
       if (epoch !== navigationEpoch.current) return false;
-      if (ok && wantsPlayback.current) void videoRef.current?.play().catch(error => setError(String(error)));
+      // 到片尾后调用 play() 会从头开始，长按快进应停在最后一帧。
+      if (ok && target === durationMs) wantsPlayback.current = false;
+      if (ok && wantsPlayback.current) void videoRef.current?.play().catch(error => {
+        if (epoch === navigationEpoch.current && wantsPlayback.current) setError(String(error));
+      });
       return ok;
     }).catch(error => {
       if (epoch === navigationEpoch.current) { wantsPlayback.current = false; setNavigationError(String(error)); }
@@ -241,7 +255,13 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
   const play = () => { if (isActive && !error) { wantsPlayback.current = true; if (stream.route !== 'native') { stream.controller.current?.play(); return; } if (navigating.current || unconfirmed.current) return; navigationEpoch.current++; void videoRef.current?.play().catch(error => setError(`播放失败：${error.message}`)); } };
   const pause = () => { wantsPlayback.current = false; stream.controller.current?.pause(); videoRef.current?.pause(); };
   const togglePlay = () => { if (wantsPlayback.current) pause(); else play(); };
-  const stepSeconds = (seconds: number) => { if (isActive) void seek((requestedMs.current ?? current()) + seconds * 1000); };
+  const stepSeconds = (seconds: number) => {
+    if (!isActive) return;
+    const target = Math.max(0, Math.min(durationMs, (requestedMs.current ?? current()) + seconds * 1000));
+    // 连按到边界后保留正在确认的同一请求。失败后允许再按一次重试。
+    if (stream.route === 'native' && target === requestedMs.current && (pendingSeek.current || !unconfirmed.current)) return;
+    void seek(target);
+  };
   const stepFrame = (delta: number) => {
     if (!isActive) return;
     // 连续逐帧操作按顺序累加，只有绝对定位与拖动才被新的逐帧请求取代。
@@ -265,7 +285,7 @@ export const VideoPlayer = forwardRef<VideoPlayerRef, VideoPlayerProps>(({
         const following = window.electronAPI?.adjacentFrame ? await window.electronAPI.adjacentFrame(videoPath, next, 1, job.id) : next + 1000 / fps;
         if (navigationEpoch.current !== epoch) return;
         // 定位到展示区间内部，避开浏览器在 VFR/B 帧边界的舍入；确认后仍保存原始帧时间。
-        if (!await seekConfirmed(next + Math.max(0, following - next) / 2, epoch, next, job)) return;
+        if (!await seekConfirmed(seekInsideFrame(next, following), epoch, next, job)) return;
       }
     }).catch(error => { if (navigationEpoch.current === epoch) { cancelSeek(); setNavigationError(`逐帧定位失败：${String(error)}`); } }).finally(() => { if (navigationEpoch.current === epoch) { navigating.current = false; if (wantsPlayback.current) play(); } });
   };
